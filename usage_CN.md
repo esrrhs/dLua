@@ -154,3 +154,80 @@ code: local tmp = { 1, 2, { 4, 5 } }
 (dlua) set [tmp] tmp[1] = 99
 (dlua) r print("debugging PID:", os.getenv("PID"))
 ```
+
+## GDB 风格命令名与栈帧导航
+
+保留全部旧别名，并支持完整命令名：
+`help/h`、`backtrace/bt/where`、`break/b`、`info/i`、`next/n`、
+`step/s`、`continue/c`、`disable/dis`、`enable/en`、`delete/d`、
+`print/p`、`list/l`、`frame/f`、`finish/fin`、`quit/q`。
+仅支持明确列出的别名，不支持 GDB 的任意前缀缩写；`print` 沿用原有
+表达式语法，并非新增 GDB 表达式引擎。
+
+在暂停状态下：
+- `frame [N]`：不带参数显示当前帧；带参数选择第 N 帧（0 为最内层）。
+- `up [N]` / `down [N]`：向调用者/被调用者移动 N 帧，默认 1。
+  非法、负数或越界请求不会改变选择。
+- `info frame`：显示选中帧和源码行。
+- `info args`：显示选中帧的具名固定形参，标量格式同 `info locals`；
+  不枚举可变参数，table/function 只显示类型，不递归求值。
+- `info breakpoints`：等同 `i b`。
+
+`info locals`、`print`、`list` 使用选中帧；每次新暂停重置到第 0 帧。
+Lua 已消除的尾调用帧无法重建。本轮不新增多 state 会话、既有协程自动发现、
+硬件 watchpoint 或所有协程 hook 的安全卸载能力。
+
+## 命令文件与挂上执行后立即退出
+
+```sh
+dlua --batch -ex bt -p 1234
+dlua --batch -ex 'info locals' --eval-command='info args' --pid 1234
+dlua --batch -x inspect.dlua -p 1234
+dlua --batch-silent --command=inspect.dlua 1234
+```
+
+支持 `-p/--pid` 和旧的位置 PID。`-ex/--eval-command`、`-x/--command`
+可重复，按参数顺序执行。不带 `--batch` 时先执行启动命令，再进入交互。
+`--batch`（也支持 `-batch`）挂上、执行命令、detach 后退出，不进入 readline；
+空 batch 只挂上再离开。`--batch-silent` 额外隐藏标准输出，保留诊断及退出码。
+`--help` 无需 attach 即可查看语法。
+
+交互提示符下也可以 `source FILE`，文件内容是调试器命令，不是 Lua 源码：
+
+```text
+# inspect.dlua
+backtrace
+frame 0
+info args
+info locals
+source details.dlua
+```
+
+每行一条，忽略空行及整行 `#` 注释；不解释行尾注释、shell 展开、文件名引号、
+多行 GDB 命令块或分号分隔命令。`source` 后整段是字面文件名，可含空格。
+嵌套 source 相对包含它的文件目录解析，最多 8 层；循环引用会报错。
+CLI 在 attach 前展开文件；交互 source 在执行前展开；缺失/不可读文件直接失败。
+最多 10000 条展开命令，每条最多 1022 字节。
+
+脚本目前支持**检查类命令**：help、bt/backtrace/where、info（locals、args、frame、
+breakpoints）、frame、up/down、print、list 及原短别名。`q/quit` 提前结束序列。
+不支持的命令显式报错，包括异步运行控制（step、next、continue、until、finish）
+及修改命令（set、r、断点编辑）；这些能力仍可在交互模式使用。
+整个序列使用同一个 Lua hook 栈快照，栈帧选择不会在两条命令间漂移。
+在已暂停的交互会话 source 后仍保持暂停。
+
+遇错立即停止后续命令。CLI 退出码：0 成功；2 参数/命令文件展开失败；
+1 挂载、命令、IPC 超时或 detach 失败。命令完成有明确代理 ACK，不靠 sleep 猜测。
+每条响应等待最多 10 秒，失联的脚本快照等待最多 15 秒，外部 gdb/hookso 与
+退出等待也有上限。仍需 Lua VM 运行至 hook、具备 ptrace 权限；单次命令退出
+不代表硬实时“瞬间”保证。print 沿用 Lua 表达式语义，有副作用且不是沙箱；
+表达式自身陷入 Lua/C 死循环无法安全强制中断。
+
+正常退出恢复选中 state 的原 hook，并清理 CLI 持有的 IPC 队列和路径文件。
+代理动态库故意保留映射：休眠协程可能仍持有复制的 hook，不能安全 dlclose。
+detach 超时/失败会返回非零；强杀 CLI 不保证目标立即恢复及 IPC 立即清理。
+每个目标只支持单调试会话。
+
+CI 的 Lua 5.3/5.4 单测/场景测试覆盖解析与真实 Lua 栈快照 ACK；Lua 5.4 attach
+任务还运行带超时的真实 CLI 批量测试 `scripts/smoke_batch.sh`，覆盖嵌套 source、
+静默输出、错误码以及目标存活和再次挂载。

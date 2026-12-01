@@ -1,7 +1,9 @@
 #include "common.h"
+#include "command_script.h"
+#include <chrono>
 
-int g_qid_recv;
-int g_qid_send;
+int g_qid_recv = -1;
+int g_qid_send = -1;
 int g_pid;
 std::string g_sohandle = "";
 std::string g_validfuncaddrvalue = "";
@@ -18,8 +20,17 @@ const int MAX_TRIGGER_DLOPEN_SECONDS = 5;
 const int MAX_TRIGGER_DLCLOSE_SECONDS = 5;
 const int MAX_TRIGGER_ARG_SECONDS = 1;
 
+bool g_agent_started = false;
+ScriptOptions g_options;
+long long cli_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 int usage() {
-    printf("dlua: pid\n");
+    printf("Usage: dlua [-p PID | PID] [--batch | --batch-silent] [-ex COMMAND] [-x FILE]\n");
+    printf("  -ex/--eval-command and -x/--command may repeat; source FILE reads debugger commands.\n");
+    printf("  Scripts support inspection commands; execution-control commands are rejected.\n");
     printf("  Env: DLUA_HOOKSO=path/to/hookso  DLUA_AGENT=path/to/dluaagent.so\n");
     return -1;
 }
@@ -28,7 +39,7 @@ std::string find_func_addr(std::string hook_func) {
     std::string funcaddrvalue = "";
 
     int out = 0;
-    std::string cmd = "gdb -p " + std::to_string(g_pid) + " -ex \"p (long)" + hook_func + "\" --batch";
+    std::string cmd = "timeout 5 gdb -p " + std::to_string(g_pid) + " -ex \"p (long)" + hook_func + "\" --batch";
     std::string ret = exec_command(cmd, out);
     if (out != 0) {
         DLOG("exec_command fail pid %d command %s", g_pid, cmd.c_str());
@@ -79,6 +90,7 @@ long long find_luastate_breakpoint(std::string hook_func, std::string &validfunc
         DLOG("exec_command hookso call ret %s", ret.c_str());
 
         lvalue = strtoll(ret.c_str(), NULL, 10);
+        if (lvalue <= 0) return -1;
         validfuncaddrvalue = funcaddrvalue;
     }
 
@@ -97,58 +109,29 @@ long long find_luastate(std::string &validfuncaddrvalue) {
 }
 
 int fini_env() {
-    DLOG("fini_env start");
-    // CLI owns SysV queue lifetime; idempotent RMID.
-    remove_msg_queue(g_qid_send);
-    g_qid_send = -1;
-    remove_msg_queue(g_qid_recv);
-    g_qid_recv = -1;
-
-    // close agent
-    {
+    int result = 0;
+    if (g_agent_started && kill(g_pid, 0) == 0) {
         int out = 0;
-        std::string cmd = g_hookso + " call " + std::to_string(g_pid) + " dluaagent.so stop_agent";
-        std::string ret = exec_command(cmd, out);
-        if (out != 0) {
-            DERR("exec_command fail pid %d command %s", g_pid, cmd.c_str());
-            return -1;
+        exec_command("timeout 5 " + g_hookso + " call " + std::to_string(g_pid) +
+                     " dluaagent.so stop_agent", out);
+        if (out != 0) result = -1;
+        bool stopped = false;
+        long long deadline = cli_ms() + 10000;
+        while (out == 0 && cli_ms() < deadline) {
+            std::string state = exec_command("timeout 2 " + g_hookso + " call " +
+                std::to_string(g_pid) + " dluaagent.so is_stop_agent", out);
+            if (script_trim(state) == "1") { stopped = true; break; }
+            usleep(10000);
         }
-        ret.erase(std::remove(ret.begin(), ret.end(), '\n'), ret.end());
-        DLOG("exec_command hookso stop_agent call ret %s", ret.c_str());
+        if (!stopped) { fprintf(stderr, "agent detach did not complete\n"); result = -1; }
+        // Keep the library mapped: dormant coroutines may still hold copied
+        // hooks. Unmapping the library here would leave dangling pointers.
     }
-
-    // wait agent stop
-    while (1) {
-        int out = 0;
-        std::string cmd = g_hookso + " call " + std::to_string(g_pid) + " dluaagent.so is_stop_agent";
-        std::string ret = exec_command(cmd, out);
-        if (out != 0) {
-            DERR("exec_command fail pid %d command %s", g_pid, cmd.c_str());
-            return -1;
-        }
-        ret.erase(std::remove(ret.begin(), ret.end(), '\n'), ret.end());
-        DLOG("exec_command hookso is_stop_agent call ret %s", ret.c_str());
-        if (ret == "1") {
-            break;
-        }
-    }
-
-    // close so
-    {
-        int out = 0;
-        std::string cmd = "timeout " + std::to_string(MAX_TRIGGER_DLCLOSE_SECONDS) + " " + g_hookso +
-                          " triggerp " + std::to_string(g_pid) + " " + g_validfuncaddrvalue +
-                          " dlclose " + g_sohandle;
-        std::string ret = exec_command(cmd, out);
-        if (out != 0) {
-            DERR("exec_command fail pid %d command %s", g_pid, cmd.c_str());
-            return -1;
-        }
-        ret.erase(std::remove(ret.begin(), ret.end(), '\n'), ret.end());
-        DLOG("exec_command hookso dlclose ret %s", ret.c_str());
-    }
-
-    return 0;
+    remove_msg_queue(g_qid_send); g_qid_send = -1;
+    remove_msg_queue(g_qid_recv); g_qid_recv = -1;
+    unlink(dlua_ipc_tmp_path(g_pid, 1).c_str());
+    unlink(dlua_ipc_tmp_path(g_pid, 2).c_str());
+    return result;
 }
 
 
@@ -166,6 +149,7 @@ int init_env() {
     int last = time(0);
     std::string validfuncaddrvalue = "";
     while (time(0) - last < MAX_FIND_WAIT_SECONDS) {
+        if (kill(g_pid, 0) != 0) return -1;
         lvalue = find_luastate(validfuncaddrvalue);
         if (lvalue == -1 || validfuncaddrvalue == "") {
             usleep(100);
@@ -206,6 +190,7 @@ int init_env() {
             return -1;
         }
         ret.erase(std::remove(ret.begin(), ret.end(), '\n'), ret.end());
+        if (ret.empty() || ret == "0" || ret == "-1") return -1;
         g_sohandle = ret;
         g_validfuncaddrvalue = validfuncaddrvalue;
         DLOG("exec_command hookso dlopen ret %s", ret.c_str());
@@ -214,7 +199,7 @@ int init_env() {
     // open agent
     {
         int out = 0;
-        std::string cmd = g_hookso + " call " + std::to_string(g_pid) +
+        std::string cmd = "timeout 5 " + g_hookso + " call " + std::to_string(g_pid) +
                           " dluaagent.so start_agent i=" + lstr + " i=" + std::to_string(g_pid);
         std::string ret = exec_command(cmd, out);
         if (out != 0) {
@@ -223,6 +208,8 @@ int init_env() {
         }
         ret.erase(std::remove(ret.begin(), ret.end(), '\n'), ret.end());
         DLOG("exec_command hookso call ret %s", ret.c_str());
+        if (script_trim(ret) != "0") return -1;
+        g_agent_started = true;
     }
 
     return 0;
@@ -248,6 +235,7 @@ int get_command() {
     char *command = readline("\n(dlua) ");
     signal(SIGINT, int_handler);
     if (!command) {
+        g_quit = 1;
         return 0;
     }
 
@@ -269,6 +257,33 @@ int get_command() {
     return 0;
 }
 
+int run_script_commands(const std::vector<std::string> &commands) {
+    struct Release {
+        ~Release() { send_msg(g_qid_send, RELEASE_MSG, "", IPC_NOWAIT); }
+    } release;
+    for (const auto &command : commands) {
+        if (command == "q" || command == "quit") { g_quit = 1; break; }
+        if (send_msg(g_qid_send, SCRIPT_MSG, command.c_str(), IPC_NOWAIT) != 0) return -1;
+        bool done = false;
+        long long deadline = cli_ms() + 10000;
+        while (cli_ms() < deadline) {
+            long type = 0;
+            char data[QUEUED_MESSAGE_MSG_LEN] = {0};
+            if (recv_msg(g_qid_recv, type, data) != 0 || kill(g_pid, 0) != 0) return -1;
+            if (type == RESULT_MSG) {
+                if (std::string(data) != "ok") {
+                    fprintf(stderr, "command failed: %s\n", command.c_str()); return -1;
+                }
+                done = true; break;
+            }
+            if (type == SHOW_MSG && !g_options.silent) process_msg(type, data);
+            if (!type) usleep(1000);
+        }
+        if (!done) { fprintf(stderr, "command timed out: %s\n", command.c_str()); return -1; }
+    }
+    return 0;
+}
+
 int process_command() {
     if (g_command == "") {
         return 0;
@@ -284,7 +299,12 @@ int process_command() {
     std::string token = result[0];
     DLOG("command begin %s", token.c_str());
 
-    if (token == "q") {
+    if (token == "source") {
+        std::vector<std::string> commands;
+        std::string error;
+        if (!expand_script_command(g_command, commands, error)) fprintf(stderr, "%s\n", error.c_str());
+        else if (run_script_commands(commands) != 0) fprintf(stderr, "source stopped after error\n");
+    } else if (token == "q" || token == "quit") {
         g_quit = 1;
     } else {
         send_msg(g_qid_send, COMMAND_MSG, g_command.c_str());
@@ -304,6 +324,8 @@ int process() {
     bool ini_ok = false;
     int last_time = time(0);
     while (time(0) - last_time < MAX_CONN_WAIT_SECONDS) {
+        if (kill(g_pid, 0) != 0) return -1;
+        usleep(1000);
         if (recv_msg(g_qid_recv, msgtype, msg) != 0) {
             break;
         }
@@ -322,9 +344,12 @@ int process() {
     }
 
     DLOG("connect ok %d", g_pid);
-    printf("attach to %d ok, use ctrl+c to input command, eg: h\n", g_pid);
+    if (!g_options.batch) printf("attach to %d ok, use ctrl+c to input command, eg: h\n", g_pid);
+    if (run_script_commands(g_options.commands) != 0) return -1;
+    if (g_options.batch || g_quit) return 0;
 
     while (g_quit != 1) {
+        if (kill(g_pid, 0) != 0) return -1;
         if (g_int != 0) {
             g_int = 0;
             get_command();
@@ -333,7 +358,7 @@ int process() {
 
         if (recv_msg(g_qid_recv, msgtype, msg) != 0) {
             DERR("recv_msg fail");
-            break;
+            return -1;
         }
 
         if (msgtype == 0) {
@@ -342,7 +367,7 @@ int process() {
         } else {
             if (process_msg(msgtype, msg) != 0) {
                 DERR("process_msg fail");
-                break;
+                return -1;
             }
         }
     }
@@ -353,13 +378,12 @@ int process() {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        usage();
-        exit(-1);
+    std::string option_error;
+    if (!parse_script_options(argc, argv, g_options, option_error)) {
+        fprintf(stderr, "%s\n", option_error.c_str()); usage(); return 2;
     }
-
-    std::string pidstr = argv[1];
-    int pid = atoi(pidstr.c_str());
+    if (g_options.help) { usage(); return 0; }
+    int pid = g_options.pid;
 
     DLOG("start main %d", pid);
     g_pid = pid;
@@ -368,7 +392,7 @@ int main(int argc, char **argv) {
     g_hookso = resolve_hookso(hookso_err);
     if (g_hookso.empty()) {
         fprintf(stderr, "%s", hookso_err.c_str());
-        exit(-1);
+        return 1;
     }
     DLOG("hookso path %s", g_hookso.c_str());
 
@@ -378,30 +402,19 @@ int main(int argc, char **argv) {
     int qid1 = open_msg_queue(path1.c_str(), 1, 0600);
     if (qid1 < 0) {
         DERR("open_msg_queue fail");
-        exit(-1);
+        fini_env(); return 1;
     }
+    g_qid_send = qid1;
     int qid2 = open_msg_queue(path2.c_str(), 1, 0600);
     if (qid2 < 0) {
         DERR("open_msg_queue fail");
-        exit(-1);
+        fini_env(); return 1;
     }
     g_qid_send = qid1;
     g_qid_recv = qid2;
 
-    if (init_env() != 0) {
-        DERR("init_env fail");
-        exit(-1);
-    }
-
-    if (process() != 0) {
-        DERR("init_env fail");
-        exit(-1);
-    }
-
-    if (fini_env() != 0) {
-        DERR("fini_env fail");
-        exit(-1);
-    }
-
-    return 0;
+    int result = init_env();
+    if (result == 0) result = process();
+    int cleanup = fini_env();
+    return result == 0 && cleanup == 0 ? 0 : 1;
 }

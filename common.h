@@ -75,14 +75,17 @@ const int LOGIN_MSG = 1;
 const int COMMAND_MSG = 2;
 const int SHOW_MSG = 3;
 const int INPUT_MSG = 4;
+const int SCRIPT_MSG = 5;
+const int RESULT_MSG = 6;
+const int RELEASE_MSG = 7;
 
-static int send_msg(int qid, long type, const char *data) {
+static int send_msg(int qid, long type, const char *data, int flags = 0) {
     QueuedMessage msg;
     msg.type = type;
     strncpy(msg.payload, data, QUEUED_MESSAGE_MSG_LEN);
     msg.payload[QUEUED_MESSAGE_MSG_LEN] = 0;
     int msgsz = strlen(msg.payload);
-    if (msgsnd(qid, &msg, msgsz, 0) != 0) {
+    if (msgsnd(qid, &msg, msgsz, flags) != 0) {
         DERR("send_msg %d %d error %d %s", qid, msgsz, errno, strerror(errno));
         return -1;
     }

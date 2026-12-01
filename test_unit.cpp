@@ -1,4 +1,5 @@
 #include "common.h"
+#include "command_script.h"
 #include <cassert>
 #include <iostream>
 
@@ -53,6 +54,39 @@ extern int g_step;
 
 int main() {
     std::cout << "=== Running dLua Unit Tests ===" << std::endl;
+    // CLI parsing is independent of ptrace and validates files before attach.
+    auto options = [](std::vector<std::string> args, ScriptOptions &o) {
+        std::vector<char *> argv;
+        for (auto &a : args) argv.push_back(&a[0]);
+        std::string error;
+        return parse_script_options(argv.size(), argv.data(), o, error);
+    };
+    {
+        ScriptOptions o;
+        assert(options({"dlua", "--batch", "-ex", "bt", "--eval-command=info args", "-p", "123"}, o));
+        assert(o.pid == 123 && o.batch && o.commands.size() == 2);
+        ScriptOptions silent;
+        assert(options({"dlua", "--batch-silent", "123"}, silent) && silent.silent);
+        for (auto args : std::vector<std::vector<std::string>>{
+            {"dlua", "-p"}, {"dlua", "-p", "0"}, {"dlua", "--unknown"},
+            {"dlua", "123", "456"}, {"dlua", "-x", "/no-such-dlua-script", "123"}}) {
+            ScriptOptions bad; assert(!options(args, bad));
+        }
+        char dir[] = "/tmp/dlua-command-test-XXXXXX";
+        assert(mkdtemp(dir));
+        std::string root = dir;
+        { std::ofstream f(root + "/inner"); f << "# comment\n\ninfo args\n"; }
+        { std::ofstream f(root + "/outer"); f << "bt\nsource inner\nframe 0\n"; }
+        { std::ofstream f(root + "/cycle"); f << "source cycle\n"; }
+        ScriptOptions files;
+        assert(options({"dlua", "--command", root + "/outer", "123"}, files));
+        assert((files.commands == std::vector<std::string>{"bt", "info args", "frame 0"}));
+        ScriptOptions cycle;
+        assert(!options({"dlua", "-x", root + "/cycle", "123"}, cycle));
+        unlink((root + "/inner").c_str()); unlink((root + "/outer").c_str());
+        unlink((root + "/cycle").c_str()); rmdir(root.c_str());
+    }
+
 
     int test_pid = 999999;
     std::string path1 = dlua_ipc_tmp_path(test_pid, 1);
@@ -404,7 +438,6 @@ int main() {
 
     // Clean up
     unlink("btest.lua");
-    lua_close(L);
     remove_msg_queue(q1);
     remove_msg_queue(q2);
     unlink(path1.c_str());
@@ -535,6 +568,21 @@ int main() {
             }
         }
         assert(saw_help);
+        // Long GDB aliases must rewrite the verb before argument parsing.
+        auto command = [&](const char *text) {
+            char data[QUEUED_MESSAGE_MSG_LEN] = {0};
+            strncpy(data, text, sizeof(data) - 1);
+            process_command(L, COMMAND_MSG, data);
+            while (recv_msg(q2, mtype, mdata) == 0 && mtype != 0) {}
+        };
+        g_blist.clear();
+        command("break test.lua:10");
+        assert(g_blist.size() == 1 && g_blist[0].line == 10);
+        command("disable"); assert(!g_blist[0].en);
+        command("enable"); assert(g_blist[0].en);
+        command("info breakpoints");
+        command("delete"); assert(g_blist.empty());
+        command("help");
         std::cout << "  -> PASS" << std::endl;
     }
 
@@ -567,6 +615,11 @@ int main() {
         std::cout << "  -> PASS" << std::endl;
     }
 
+    lua_close(L);
+    remove_msg_queue(q1);
+    remove_msg_queue(q2);
+    unlink(path1.c_str());
+    unlink(path2.c_str());
     std::cout << "\nALL TESTS PASSED SUCCESSFULLY!" << std::endl;
     return 0;
 }

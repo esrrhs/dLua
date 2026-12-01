@@ -120,3 +120,7 @@
 - **仅支持 Linux + hookso + gdb**：动态附加依赖 [hookso](https://github.com/esrrhs/hookso) 与 `gdb` 地址查找；hookso 在运行时解析（非 submodule 打包）。
 - **源路径匹配**：断点通过 basename/后缀规则匹配 Lua `short_src`；路径歧义时请优先使用 `bt` 中显示的路径。
 
+
+现已支持 GDB 风格完整命令别名、`up`/`down`、`frame`、`info frame` 与 `info args`；详见[用法说明](usage_CN.md)中的语法及限制。
+
+单次挂载执行退出：`dlua --batch -ex bt -p PID`；命令文件：`dlua --batch -x inspect.dlua -p PID` 或交互 `source FILE`。支持的检查命令、退出码和安全边界详见[用法说明](usage_CN.md)。

@@ -24,6 +24,10 @@ const int RUNNING_STATE_BEGIN = 1;
 const int RUNNING_STATE_RUNNING = 2;
 const int RUNNING_STATE_END = 3;
 
+bool g_script_error = false;
+bool g_script_session = false;
+int script_error(const char *text);
+int agent_send(long type, const char *text);
 int g_qid_send;
 int g_qid_recv;
 lua_State *g_L;
@@ -51,6 +55,17 @@ int g_until_level;
 std::string g_until_file;
 
 void hook_handler(lua_State *L, lua_Debug *par);
+
+int agent_send(long type, const char *text) {
+    int ret = send_msg(g_qid_send, type, text, g_script_session ? IPC_NOWAIT : 0);
+    if (ret != 0) g_script_error = true;
+    return ret;
+}
+
+int script_error(const char *text) {
+    g_script_error = true;
+    return agent_send(SHOW_MSG, text);
+}
 
 extern "C" int is_stop_agent() {
     if (g_opening == RUNNING_STATE_STOP) {
@@ -222,9 +237,10 @@ int ini_agent() {
     g_qid_send = qid2;
     g_qid_recv = qid1;
 
-    send_msg(g_qid_send, LOGIN_MSG, std::to_string(g_pid).c_str());
+    agent_send(LOGIN_MSG, std::to_string(g_pid).c_str());
 
     g_blist.clear();
+    g_script_session = false;
     g_step = 0;
     g_step_next = 0;
     g_step_next_in = 0;
@@ -294,11 +310,11 @@ int send_show_chunked(const std::string &msg) {
     // SysV payload capped at QUEUED_MESSAGE_MSG_LEN (1023) usable bytes.
     const size_t maxlen = (size_t) QUEUED_MESSAGE_MSG_LEN;
     if (msg.size() <= maxlen) {
-        return send_msg(g_qid_send, SHOW_MSG, msg.c_str());
+        return agent_send(SHOW_MSG, msg.c_str());
     }
     for (size_t off = 0; off < msg.size(); off += maxlen) {
         std::string piece = msg.substr(off, maxlen);
-        if (send_msg(g_qid_send, SHOW_MSG, piece.c_str()) != 0) {
+        if (agent_send(SHOW_MSG, piece.c_str()) != 0) {
             return -1;
         }
     }
@@ -307,7 +323,12 @@ int send_show_chunked(const std::string &msg) {
 
 int process_help_command() {
     std::string ret =
-        "h\thelp commands\n"
+        "h\thelp commands (help)\n"
+        "source FILE\tread inspection commands from a file (CLI)\n"
+        "GDB aliases: backtrace/where, break, info, next, step, continue,\n"
+        "disable, enable, delete, print, list, frame, finish\n"
+        "up/down [N]\tselect caller/callee frame\n"
+        "info args / info frame / info breakpoints\n"
         "q\tquit\n"
         "bt\tshow cur call stack\n"
         "b\tadd breakpoint, eg: b test.lua:123 or b test.lua : 123\n"
@@ -534,7 +555,7 @@ int process_b_command(lua_State *L, const std::vector <std::string> &result, cha
             file = entry.short_src;
             linestr = std::to_string(entry.currentline);
         } else {
-            send_msg(g_qid_send, SHOW_MSG, "breakpoint need file:line\n");
+            script_error("breakpoint need file:line\n");
             return 0;
         }
     } else {
@@ -581,7 +602,7 @@ int process_b_command(lua_State *L, const std::vector <std::string> &result, cha
         // 4) func (e.g., funcname or table.funcname)
         if (split_file_line(bpos, file, linestr)) {
             if (file.empty() || !is_digits(linestr)) {
-                send_msg(g_qid_send, SHOW_MSG,
+                agent_send(SHOW_MSG,
                          "invalid breakpoint location, expect file:line with numeric line, eg: b test.lua:123\n");
                 return 0;
             }
@@ -627,7 +648,7 @@ int process_b_command(lua_State *L, const std::vector <std::string> &result, cha
                 for (int i = 0; i < (int)tokens.size() - 1; ++i) {
                     if (!lua_istable(L, -1)) {
                         lua_settop(L, oldn);
-                        send_msg(g_qid_send, SHOW_MSG, (std::string("can not find table ") + tokens[i]).c_str());
+                        agent_send(SHOW_MSG, (std::string("can not find table ") + tokens[i]).c_str());
                         return 0;
                     }
                     lua_getfield(L, -1, tokens[i + 1].c_str());
@@ -638,7 +659,7 @@ int process_b_command(lua_State *L, const std::vector <std::string> &result, cha
                 memset(&entry, 0, sizeof(entry));
                 if (!lua_isfunction(L, -1)) {
                     lua_settop(L, oldn);
-                    send_msg(g_qid_send, SHOW_MSG,
+                    agent_send(SHOW_MSG,
                              (std::string("can not find function ") + tokens[tokens.size() - 1]).c_str());
                     return 0;
                 }
@@ -653,7 +674,7 @@ int process_b_command(lua_State *L, const std::vector <std::string> &result, cha
                 file = entry.short_src;
                 linestr = std::to_string(entry.linedefined + 1);
             } else {
-                send_msg(g_qid_send, SHOW_MSG, "invalid breakpoint format, eg: b test.lua:123 or b test.lua 123\n");
+                script_error("invalid breakpoint format, eg: b test.lua:123 or b test.lua 123\n");
                 return 0;
             }
         }
@@ -661,7 +682,7 @@ int process_b_command(lua_State *L, const std::vector <std::string> &result, cha
 
     DLOG("process_b_command start %s %s %s", file.c_str(), linestr.c_str(), ifparam.c_str());
     if (!is_digits(linestr)) {
-        send_msg(g_qid_send, SHOW_MSG, "invalid line number, expect digits\n");
+        script_error("invalid line number, expect digits\n");
         return 0;
     }
     int line = atoi(linestr.c_str());
@@ -676,7 +697,7 @@ int process_b_command(lua_State *L, const std::vector <std::string> &result, cha
         char buff[128] = {0};
         snprintf(buff, sizeof(buff) - 1, "there is no code at %s:%d", file.c_str(), line);
         ret = buff;
-        send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+        agent_send(SHOW_MSG, ret.c_str());
         return 0;
     }
 
@@ -698,7 +719,7 @@ int process_b_command(lua_State *L, const std::vector <std::string> &result, cha
         std::string leftstr = "";
         std::map<std::string, int> inputval;
         if (get_input_val(ifparam, inputval, leftstr) != 0) {
-            send_msg(g_qid_send, SHOW_MSG, "eg: b test.lua:33 if [a,b] a + b == 10 ");
+            script_error("eg: b test.lua:33 if [a,b] a + b == 10 ");
             return 0;
         }
         ifparam = leftstr;
@@ -718,7 +739,7 @@ int process_b_command(lua_State *L, const std::vector <std::string> &result, cha
         if (status != 0) {
             std::string ret = lua_tostring(L, -1);
             lua_settop(L, oldn);
-            send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+            agent_send(SHOW_MSG, ret.c_str());
             return 0;
         }
         lua_settop(L, oldn);
@@ -757,8 +778,8 @@ int process_b_command(lua_State *L, const std::vector <std::string> &result, cha
              g_blist[bindex].file.c_str(), g_blist[bindex].line, g_blist[bindex].ifstr.c_str());
     DLOG("process_b_command %d %s %d", g_blist[bindex].no, g_blist[bindex].file.c_str(), g_blist[bindex].line);
     ret = buff;
-    send_msg(g_qid_send, SHOW_MSG, ret.c_str());
-    send_msg(g_qid_send, SHOW_MSG, (std::string("code: ") + code).c_str());
+    agent_send(SHOW_MSG, ret.c_str());
+    agent_send(SHOW_MSG, (std::string("code: ") + code).c_str());
 
     update_hook_mask(L);
     return 0;
@@ -766,12 +787,12 @@ int process_b_command(lua_State *L, const std::vector <std::string> &result, cha
 
 int process_i_command(lua_State *L, const std::vector <std::string> &result) {
     if (result.size() < 2) {
-        send_msg(g_qid_send, SHOW_MSG, "info need param\n");
+        script_error("info need param\n");
         return 0;
     }
 
     std::string param = result[1];
-    if (param == "b") {
+    if (param == "b" || param == "breakpoints") {
         std::string ret = "Num\tEnb\tDisp\tWhat\tHit\tIf\n";
         char buff[128] = {0};
         for (int i = 0; i < (int) g_blist.size(); ++i) {
@@ -783,22 +804,24 @@ int process_i_command(lua_State *L, const std::vector <std::string> &result) {
         }
         DLOG("process_i_command b %s", ret.c_str());
         send_show_chunked(ret);
-    } else if (param == "locals" || param == "l") {
+    } else if (param == "locals" || param == "l" || param == "args") {
         if (g_step == 0) {
-            send_msg(g_qid_send, SHOW_MSG, "need in step mode\n");
+            script_error("need in step mode\n");
             return 0;
         }
         lua_Debug entry;
         memset(&entry, 0, sizeof(entry));
         if (lua_getstack(L, g_step_debug_level, &entry) <= 0) {
-            send_msg(g_qid_send, SHOW_MSG, "no stack frame\n");
+            script_error("no stack frame\n");
             return 0;
         }
-        std::string ret = "Locals:\n";
+        lua_getinfo(L, "u", &entry);
+        std::string ret = param == "args" ? "Arguments:\n" : "Locals:\n";
         char buff[256] = {0};
         int i = 1;
         int shown = 0;
         while (1) {
+            if (param == "args" && i > entry.nparams) break;
             const char *name = lua_getlocal(L, &entry, i);
             if (name == NULL) {
                 break;
@@ -834,7 +857,7 @@ int process_i_command(lua_State *L, const std::vector <std::string> &result) {
         }
         send_show_chunked(ret);
     } else {
-        send_msg(g_qid_send, SHOW_MSG, "param not support, try: i b / i locals\n");
+        script_error("param not support, try: i b / i locals\n");
         return 0;
     }
 
@@ -899,7 +922,7 @@ int process_dis_command(lua_State *L, const std::vector <std::string> &result) {
         snprintf(buff, sizeof(buff) - 1, "disable all breakpoint\n");
     }
     std::string ret = buff;
-    send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+    agent_send(SHOW_MSG, ret.c_str());
     update_hook_mask(L);
     return 0;
 }
@@ -923,7 +946,7 @@ int process_en_command(lua_State *L, const std::vector <std::string> &result) {
         snprintf(buff, sizeof(buff) - 1, "enable all breakpoint\n");
     }
     std::string ret = buff;
-    send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+    agent_send(SHOW_MSG, ret.c_str());
     update_hook_mask(L);
     return 0;
 }
@@ -952,20 +975,20 @@ int process_d_command(lua_State *L, const std::vector <std::string> &result) {
         snprintf(buff, sizeof(buff) - 1, "delete all breakpoint\n");
     }
     std::string ret = buff;
-    send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+    agent_send(SHOW_MSG, ret.c_str());
     update_hook_mask(L);
     return 0;
 }
 
 int process_p_command(lua_State *L, const std::vector <std::string> &result, char data[QUEUED_MESSAGE_MSG_LEN]) {
     if (result.size() < 2) {
-        send_msg(g_qid_send, SHOW_MSG, "print need param\n");
-        return 0;
+        script_error("print need param\n");
+        g_script_error = true; return 0;
     }
 
     if (g_step == 0) {
-        send_msg(g_qid_send, SHOW_MSG, "need in step mode\n");
-        return 0;
+        script_error("need in step mode\n");
+        g_script_error = true; return 0;
     }
 
     std::string input = data;
@@ -979,11 +1002,11 @@ int process_p_command(lua_State *L, const std::vector <std::string> &result, cha
     lua_Debug entry;
     memset(&entry, 0, sizeof(entry));
     if (lua_getstack(L, g_step_debug_level, &entry) <= 0) {
-        return 0;
+        g_script_error = true; return 0;
     }
     int status = lua_getinfo(L, "Sln", &entry);
     if (status <= 0) {
-        return 0;
+        g_script_error = true; return 0;
     }
 
     int oldn = lua_gettop(L);
@@ -1064,8 +1087,8 @@ int process_p_command(lua_State *L, const std::vector <std::string> &result, cha
     lua_getglobal(L, "dlua_pprint");
     if (!lua_isfunction(L, -1)) {
         lua_settop(L, oldn);
-        send_msg(g_qid_send, SHOW_MSG, "get dlua_pprint fail\n");
-        return 0;
+        script_error("get dlua_pprint fail\n");
+        g_script_error = true; return 0;
     }
 
     if (result.size() >= 3 && param.length() > 0 && param[0] == '[') {
@@ -1073,8 +1096,9 @@ int process_p_command(lua_State *L, const std::vector <std::string> &result, cha
         std::string leftstr;
         std::map<std::string, int> inputval;
         if (get_input_val(param, inputval, leftstr) != 0) {
-            send_msg(g_qid_send, SHOW_MSG, "eg: p [t] t.a");
-            return 0;
+            script_error("eg: p [t] t.a");
+            lua_settop(L, oldn);
+            g_script_error = true; return 0;
         }
 
         std::string loadstr = "function dlua_p_val(";
@@ -1091,37 +1115,39 @@ int process_p_command(lua_State *L, const std::vector <std::string> &result, cha
         if (status != 0) {
             std::string ret = lua_tostring(L, -1);
             lua_settop(L, oldn);
-            send_msg(g_qid_send, SHOW_MSG, ret.c_str());
-            return 0;
+            agent_send(SHOW_MSG, ret.c_str());
+            g_script_error = true; return 0;
         }
 
         lua_getglobal(L, "dlua_p_val");
         if (!lua_isfunction(L, -1)) {
             lua_settop(L, oldn);
-            send_msg(g_qid_send, SHOW_MSG, "get dlua_p_val fail\n");
-            return 0;
+            script_error("get dlua_p_val fail\n");
+            g_script_error = true; return 0;
         }
 
         for (auto it = inputval.begin(); it != inputval.end(); it++) {
             if (!find_and_push_val(L, it->first, g_step_debug_level)) {
                 lua_settop(L, oldn);
-                send_msg(g_qid_send, SHOW_MSG, (std::string("can not find val ") + it->first).c_str());
-                return 0;
+                agent_send(SHOW_MSG, (std::string("can not find val ") + it->first).c_str());
+                g_script_error = true; return 0;
             }
         }
 
-        lua_pcall(L, inputval.size(), 1, 0);
+        if (lua_pcall(L, inputval.size(), 1, 0) != LUA_OK) {
+            script_error(lua_tostring(L, -1)); lua_settop(L, oldn); return 0;
+        }
 
-        lua_pcall(L, 1, 1, 0);
+        if (lua_pcall(L, 1, 1, 0) != LUA_OK) g_script_error = true;
     } else {
         // p aa
         bool find = find_and_push_val(L, param, g_step_debug_level);
         if (!find) {
             std::string tmp = "return dlua_pprint(" + param + ")";
-            luaL_dostring(L, tmp.c_str());
+            if (luaL_dostring(L, tmp.c_str()) != LUA_OK) g_script_error = true;
             DLOG("call dlua_pprint %s", param.c_str());
         } else {
-            lua_pcall(L, 1, 1, 0);
+            if (lua_pcall(L, 1, 1, 0) != LUA_OK) g_script_error = true;
         }
     }
 
@@ -1133,10 +1159,10 @@ int process_p_command(lua_State *L, const std::vector <std::string> &result, cha
         size_t pos = 0;
         while ((pos = ret.find(delimiter)) != std::string::npos) {
             std::string token = ret.substr(0, pos);
-            send_msg(g_qid_send, SHOW_MSG, token.c_str());
+            agent_send(SHOW_MSG, token.c_str());
             ret.erase(0, pos + delimiter.length());
         }
-        send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+        agent_send(SHOW_MSG, ret.c_str());
     }
 
     lua_settop(L, oldn);
@@ -1154,7 +1180,7 @@ int process_l_command(lua_State *L, const std::vector <std::string> &result) {
     }
 
     if (g_step == 0) {
-        send_msg(g_qid_send, SHOW_MSG, "need in step mode\n");
+        script_error("need in step mode\n");
         return 0;
     }
 
@@ -1184,39 +1210,42 @@ int process_l_command(lua_State *L, const std::vector <std::string> &result) {
         char buff[128] = {0};
         snprintf(buff, sizeof(buff) - 1, "%d %s\n", line, code.c_str());
         ret = buff;
-        send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+        agent_send(SHOW_MSG, ret.c_str());
     }
 
     return 0;
 }
 
 int process_f_command(lua_State *L, const std::vector <std::string> &result) {
-    if (result.size() < 2) {
-        send_msg(g_qid_send, SHOW_MSG, "frame need param\n");
-        return 0;
-    }
-
     if (g_step == 0) {
-        send_msg(g_qid_send, SHOW_MSG, "need in step mode\n");
+        script_error("need in step mode\n");
         return 0;
     }
 
-    int frame = atoi(result[1].c_str());
+    int frame = g_step_debug_level;
+    if (result.size() > 2 || (result.size() == 2 &&
+        (!is_digits(result[1]) || result[1].size() > 8))) {
+        script_error("invalid frame number\n");
+        return 0;
+    }
+    if (result.size() == 2) frame = atoi(result[1].c_str());
 
     lua_Debug entry;
     memset(&entry, 0, sizeof(entry));
     if (lua_getstack(L, frame, &entry) <= 0) {
         char buff[128] = {0};
+        g_script_error = true;
         snprintf(buff, sizeof(buff) - 1, "frame set fail %d\n", frame);
         std::string ret = buff;
-        send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+        agent_send(SHOW_MSG, ret.c_str());
     } else {
         int status = lua_getinfo(L, "Sln", &entry);
         if (status <= 0) {
             char buff[128] = {0};
-            snprintf(buff, sizeof(buff) - 1, "frame set fail %d\n", frame);
+            g_script_error = true;
+        snprintf(buff, sizeof(buff) - 1, "frame set fail %d\n", frame);
             std::string ret = buff;
-            send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+            agent_send(SHOW_MSG, ret.c_str());
         } else {
             g_step_debug_level = frame;
 
@@ -1227,14 +1256,14 @@ int process_f_command(lua_State *L, const std::vector <std::string> &result) {
             int curline = entry.currentline;
             snprintf(buff, sizeof(buff) - 1, "#%d %s at %s:%d\n", frame, curfunc.c_str(), curfile.c_str(), curline);
             std::string ret = buff;
-            send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+            agent_send(SHOW_MSG, ret.c_str());
 
             // 16          printf("dlua: pid\n");
             std::string code = get_file_code(curfile, curline);
             memset(buff, 0, sizeof(buff));
             snprintf(buff, sizeof(buff) - 1, "%d %s\n", curline, code.c_str());
             ret = buff;
-            send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+            agent_send(SHOW_MSG, ret.c_str());
         }
     }
 
@@ -1243,12 +1272,12 @@ int process_f_command(lua_State *L, const std::vector <std::string> &result) {
 
 int process_set_command(lua_State *L, const std::vector <std::string> &result, char data[QUEUED_MESSAGE_MSG_LEN]) {
     if (result.size() < 2) {
-        send_msg(g_qid_send, SHOW_MSG, "set need param\n");
+        script_error("set need param\n");
         return 0;
     }
 
     if (g_step == 0) {
-        send_msg(g_qid_send, SHOW_MSG, "need in step mode\n");
+        script_error("need in step mode\n");
         return 0;
     }
 
@@ -1261,7 +1290,7 @@ int process_set_command(lua_State *L, const std::vector <std::string> &result, c
         // set [a] a.t = 123
         std::string leftstr;
         if (get_input_val(input, inputval, leftstr) != 0) {
-            send_msg(g_qid_send, SHOW_MSG, "eg: set [t] t.a=1");
+            script_error("eg: set [t] t.a=1");
             return 0;
         }
         input = leftstr;
@@ -1270,7 +1299,7 @@ int process_set_command(lua_State *L, const std::vector <std::string> &result, c
     std::string delimiter = "=";
     size_t pos = input.find(delimiter);
     if (pos == std::string::npos) {
-        send_msg(g_qid_send, SHOW_MSG, "param is xxx=xxx\n");
+        agent_send(SHOW_MSG, "param is xxx=xxx\n");
         return 0;
     }
     std::string val = input.substr(0, pos);
@@ -1340,7 +1369,7 @@ int process_set_command(lua_State *L, const std::vector <std::string> &result, c
         if (status != 0) {
             std::string ret = lua_tostring(L, -1);
             lua_settop(L, oldn);
-            send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+            agent_send(SHOW_MSG, ret.c_str());
             return 0;
         }
     } else {
@@ -1367,7 +1396,7 @@ int process_set_command(lua_State *L, const std::vector <std::string> &result, c
         if (status != 0) {
             std::string ret = lua_tostring(L, -1);
             lua_settop(L, oldn);
-            send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+            agent_send(SHOW_MSG, ret.c_str());
             return 0;
         }
 
@@ -1376,14 +1405,14 @@ int process_set_command(lua_State *L, const std::vector <std::string> &result, c
         lua_getglobal(L, "dlua_set_val");
         if (!lua_isfunction(L, -1)) {
             lua_settop(L, oldn);
-            send_msg(g_qid_send, SHOW_MSG, "get dlua_set_val fail\n");
+            script_error("get dlua_set_val fail\n");
             return 0;
         }
 
         for (auto it = inputval.begin(); it != inputval.end(); it++) {
             if (!find_and_push_val(L, it->first, g_step_debug_level)) {
                 lua_settop(L, oldn);
-                send_msg(g_qid_send, SHOW_MSG, (std::string("can not find val ") + it->first).c_str());
+                agent_send(SHOW_MSG, (std::string("can not find val ") + it->first).c_str());
                 return 0;
             }
         }
@@ -1393,7 +1422,7 @@ int process_set_command(lua_State *L, const std::vector <std::string> &result, c
         if (ret != 0) {
             std::string ret = lua_tostring(L, -1);
             lua_settop(L, oldn);
-            send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+            agent_send(SHOW_MSG, ret.c_str());
             return 0;
         }
         DLOG("process_set_command newn %d", lua_gettop(L));
@@ -1407,7 +1436,7 @@ int process_set_command(lua_State *L, const std::vector <std::string> &result, c
             lua_getglobal(L, "dlua_setvarvalue");
             if (!lua_isfunction(L, -1)) {
                 lua_settop(L, oldn);
-                send_msg(g_qid_send, SHOW_MSG, "get dlua_setvarvalue fail\n");
+                script_error("get dlua_setvarvalue fail\n");
                 return 0;
             }
 
@@ -1427,14 +1456,14 @@ int process_set_command(lua_State *L, const std::vector <std::string> &result, c
             if (ret != 0) {
                 std::string ret = lua_tostring(L, -1);
                 lua_settop(L, oldn);
-                send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+                agent_send(SHOW_MSG, ret.c_str());
                 return 0;
             }
 
             bool suc = lua_toboolean(L, -1);
             if (!suc) {
                 lua_settop(L, oldn);
-                send_msg(g_qid_send, SHOW_MSG, (std::string("dlua_setvarvalue set ") + name + " fail").c_str());
+                agent_send(SHOW_MSG, (std::string("dlua_setvarvalue set ") + name + " fail").c_str());
                 return 0;
             }
 
@@ -1447,7 +1476,7 @@ int process_set_command(lua_State *L, const std::vector <std::string> &result, c
 
     DLOG("luaL_dostring ret ok");
 
-    send_msg(g_qid_send, SHOW_MSG, "set ok");
+    agent_send(SHOW_MSG, "set ok");
     lua_settop(L, oldn);
 
     return 0;
@@ -1455,12 +1484,12 @@ int process_set_command(lua_State *L, const std::vector <std::string> &result, c
 
 int process_r_command(lua_State *L, const std::vector <std::string> &result, char data[QUEUED_MESSAGE_MSG_LEN]) {
     if (result.size() < 2) {
-        send_msg(g_qid_send, SHOW_MSG, "r need param\n");
+        script_error("r need param\n");
         return 0;
     }
 
     if (g_step == 0) {
-        send_msg(g_qid_send, SHOW_MSG, "need in step mode\n");
+        script_error("need in step mode\n");
         return 0;
     }
 
@@ -1485,7 +1514,7 @@ int process_r_command(lua_State *L, const std::vector <std::string> &result, cha
         std::string leftstr;
         std::map<std::string, int> inputval;
         if (get_input_val(input, inputval, leftstr) != 0) {
-            send_msg(g_qid_send, SHOW_MSG, "eg: p [t] t.a");
+            script_error("eg: p [t] t.a");
             return 0;
         }
 
@@ -1503,21 +1532,21 @@ int process_r_command(lua_State *L, const std::vector <std::string> &result, cha
         if (status != 0) {
             std::string ret = lua_tostring(L, -1);
             lua_settop(L, oldn);
-            send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+            agent_send(SHOW_MSG, ret.c_str());
             return 0;
         }
 
         lua_getglobal(L, "dlua_r_val");
         if (!lua_isfunction(L, -1)) {
             lua_settop(L, oldn);
-            send_msg(g_qid_send, SHOW_MSG, "get dlua_r_val fail\n");
+            script_error("get dlua_r_val fail\n");
             return 0;
         }
 
         for (auto it = inputval.begin(); it != inputval.end(); it++) {
             if (!find_and_push_val(L, it->first, g_step_debug_level)) {
                 lua_settop(L, oldn);
-                send_msg(g_qid_send, SHOW_MSG, (std::string("can not find val ") + it->first).c_str());
+                agent_send(SHOW_MSG, (std::string("can not find val ") + it->first).c_str());
                 return 0;
             }
         }
@@ -1526,7 +1555,7 @@ int process_r_command(lua_State *L, const std::vector <std::string> &result, cha
         if (ret != 0) {
             std::string ret = lua_tostring(L, -1);
             lua_settop(L, oldn);
-            send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+            agent_send(SHOW_MSG, ret.c_str());
             return 0;
         }
         lua_settop(L, oldn);
@@ -1539,14 +1568,14 @@ int process_r_command(lua_State *L, const std::vector <std::string> &result, cha
         if (status != 0) {
             std::string ret = lua_tostring(L, -1);
             lua_settop(L, oldn);
-            send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+            agent_send(SHOW_MSG, ret.c_str());
             return 0;
         }
 
         lua_getglobal(L, "dlua_r_val");
         if (!lua_isfunction(L, -1)) {
             lua_settop(L, oldn);
-            send_msg(g_qid_send, SHOW_MSG, "get dlua_r_val fail\n");
+            script_error("get dlua_r_val fail\n");
             return 0;
         }
 
@@ -1554,7 +1583,7 @@ int process_r_command(lua_State *L, const std::vector <std::string> &result, cha
         if (ret != 0) {
             std::string ret = lua_tostring(L, -1);
             lua_settop(L, oldn);
-            send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+            agent_send(SHOW_MSG, ret.c_str());
             return 0;
         }
         lua_settop(L, oldn);
@@ -1565,7 +1594,7 @@ int process_r_command(lua_State *L, const std::vector <std::string> &result, cha
 
 int process_until_command(lua_State *L, const std::vector <std::string> &result) {
     if (g_step == 0) {
-        send_msg(g_qid_send, SHOW_MSG, "need in step mode\n");
+        script_error("need in step mode\n");
         return 0;
     }
 
@@ -1582,7 +1611,7 @@ int process_until_command(lua_State *L, const std::vector <std::string> &result)
     int target_line = entry.currentline + 1;
     if (result.size() >= 2) {
         if (!is_digits(result[1])) {
-            send_msg(g_qid_send, SHOW_MSG, "until need line number, eg: until 40\n");
+            script_error("until need line number, eg: until 40\n");
             return 0;
         }
         target_line = atoi(result[1].c_str());
@@ -1600,7 +1629,7 @@ int process_until_command(lua_State *L, const std::vector <std::string> &result)
 
     char buff[128] = {0};
     snprintf(buff, sizeof(buff) - 1, "until %s:%d\n", g_until_file.c_str(), g_until_line);
-    send_msg(g_qid_send, SHOW_MSG, buff);
+    agent_send(SHOW_MSG, buff);
     update_hook_mask(L);
     return 0;
 }
@@ -1619,6 +1648,39 @@ int process_command(lua_State *L, long type, char data[QUEUED_MESSAGE_MSG_LEN]) 
         return 0;
     }
     std::string token = result[0];
+    const std::map<std::string, std::string> aliases = {
+        {"help", "h"}, {"backtrace", "bt"}, {"where", "bt"},
+        {"break", "b"}, {"info", "i"}, {"next", "n"},
+        {"step", "s"}, {"continue", "c"}, {"disable", "dis"},
+        {"enable", "en"}, {"delete", "d"}, {"print", "p"},
+        {"list", "l"}, {"frame", "f"}, {"finish", "fin"}
+    };
+    auto alias = aliases.find(token);
+    if (alias != aliases.end()) {
+        std::string rest = command;
+        strip_command_verb(rest, token);
+        token = alias->second;
+        command = token + (rest.empty() ? "" : " " + rest);
+        memset(data, 0, QUEUED_MESSAGE_MSG_LEN);
+        strncpy(data, command.c_str(), QUEUED_MESSAGE_MSG_LEN - 1);
+        result[0] = token;
+    }
+    if (token == "up" || token == "down") {
+        if (g_step == 0 || result.size() > 2 ||
+            (result.size() == 2 && (!is_digits(result[1]) || result[1].size() > 8))) {
+            script_error("need stopped frame and nonnegative count\n");
+            return 0;
+        }
+        int count = result.size() == 2 ? atoi(result[1].c_str()) : 1;
+        int target = g_step_debug_level + (token == "up" ? count : -count);
+        if (target < 0 || target > lastlevel(L)) {
+            script_error("frame out of range\n");
+            return 0;
+        }
+        return process_f_command(L, {"f", std::to_string(target)});
+    }
+    if (token == "i" && result.size() == 2 && result[1] == "frame")
+        return process_f_command(L, {"f"});
     int ret = 0;
 
     if (token == "h") {
@@ -1666,17 +1728,49 @@ int process_command(lua_State *L, long type, char data[QUEUED_MESSAGE_MSG_LEN]) 
     } else if (token == "r") {
         ret = process_r_command(L, result, data);
     } else {
-        send_msg(g_qid_send, SHOW_MSG, "use h for help\n");
+        script_error("use h for help\n");
     }
 
     if (g_step != 0 && g_step_next_in == 0 && g_step_next == 0 && g_step_next_out == 0 && g_until_active == 0) {
-        send_msg(g_qid_send, INPUT_MSG, "");
+        agent_send(INPUT_MSG, "");
     }
 
     return ret;
 }
 
 int process_msg(lua_State *L, long type, char data[QUEUED_MESSAGE_MSG_LEN]) {
+    if (type == RELEASE_MSG) { g_script_session = false; return 0; }
+    if (type == SCRIPT_MSG) {
+        g_script_session = true;
+        std::istringstream input(data);
+        std::vector<std::string> words;
+        for (std::string w; input >> w;) words.push_back(w);
+        const std::set<std::string> allowed = {
+            "h", "help", "bt", "backtrace", "where", "i", "info",
+            "f", "frame", "up", "down", "p", "print", "l", "list"
+        };
+        g_script_error = false;
+        if (words.empty() || !allowed.count(words[0])) {
+            script_error("unsupported scripted command (inspection commands only)\n");
+        } else if ((words[0] == "i" || words[0] == "info") &&
+                   (words.size() != 2 || !std::set<std::string>{"b", "breakpoints", "locals", "l", "args", "frame"}.count(words[1]))) {
+            script_error("invalid info subcommand\n");
+        } else if ((words[0] == "bt" || words[0] == "backtrace" || words[0] == "where" || words[0] == "h" || words[0] == "help") && words.size() != 1) {
+            script_error("unexpected command arguments\n");
+        } else if ((words[0] == "l" || words[0] == "list") &&
+                   (words.size() > 2 || (words.size() == 2 && (!is_digits(words[1]) || words[1].size() > 4)))) {
+            script_error("invalid list width\n");
+        } else {
+            int old_step = g_step;
+            int top = lua_gettop(L);
+            g_step = 1; // synchronous snapshot on the target's Lua hook thread
+            process_command(L, COMMAND_MSG, data);
+            lua_settop(L, top);
+            g_step = old_step;
+            update_hook_mask(L);
+        }
+        return agent_send(RESULT_MSG, g_script_error ? "error" : "ok");
+    }
     if (type == COMMAND_MSG) {
         return process_command(L, type, data);
     }
@@ -1744,7 +1838,7 @@ int check_bp(lua_State *L) {
                     if (newn > oldn) {
                         if (lua_isstring(L, -1)) {
                             std::string ret = lua_tostring(L, -1);
-                            send_msg(g_qid_send, SHOW_MSG,
+                            agent_send(SHOW_MSG,
                                      (std::string("breakpoint if val return str ") + ret).c_str());
                             hit = true;
                         } else if (lua_isboolean(L, -1)) {
@@ -1756,12 +1850,12 @@ int check_bp(lua_State *L) {
                         } else {
                             int tp = lua_type(L, -1);
                             const char *tyname = lua_typename(L, tp);
-                            send_msg(g_qid_send, SHOW_MSG,
+                            agent_send(SHOW_MSG,
                                      (std::string("breakpoint if val type is ") + tyname).c_str());
                             hit = true;
                         }
                     } else {
-                        send_msg(g_qid_send, SHOW_MSG, "breakpoint if val no return");
+                        agent_send(SHOW_MSG, "breakpoint if val no return");
                         hit = true;
                     }
                 }
@@ -1807,7 +1901,7 @@ int check_bp(lua_State *L) {
             g_step_next_out = 0;
             char ubuf[128] = {0};
             snprintf(ubuf, sizeof(ubuf) - 1, "until hit at %s:%d\n", curfile.c_str(), curline);
-            send_msg(g_qid_send, SHOW_MSG, ubuf);
+            agent_send(SHOW_MSG, ubuf);
             update_hook_mask(L);
         }
     }
@@ -1818,7 +1912,7 @@ int check_bp(lua_State *L) {
         snprintf(buff, sizeof(buff) - 1, "Breakpoint %d, %s at %s:%d\n", g_blist[bindex].no, curfunc.c_str(),
                  g_blist[bindex].file.c_str(), g_blist[bindex].line);
         ret = buff;
-        send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+        agent_send(SHOW_MSG, ret.c_str());
 
         if (g_blist[bindex].temporary) {
             int delno = g_blist[bindex].no;
@@ -1855,6 +1949,7 @@ int check_bp(lua_State *L) {
         }
 
         if (need_stop) {
+            g_step_debug_level = 0;
 
             if (curfunc != g_step_last_func) {
                 // usage () at main.cpp:15
@@ -1862,7 +1957,7 @@ int check_bp(lua_State *L) {
                 char buff[128] = {0};
                 snprintf(buff, sizeof(buff) - 1, "%s at %s:%d\n", curfunc.c_str(), curfile.c_str(), curline);
                 ret = buff;
-                send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+                agent_send(SHOW_MSG, ret.c_str());
             }
 
             // 968     in lapi.c
@@ -1871,7 +1966,7 @@ int check_bp(lua_State *L) {
             std::string code = get_file_code(curfile, curline);
             snprintf(buff, sizeof(buff) - 1, "%d %s\n", curline, code.c_str());
             ret = buff;
-            send_msg(g_qid_send, SHOW_MSG, ret.c_str());
+            agent_send(SHOW_MSG, ret.c_str());
 
             g_step_last_file = curfile;
             g_step_last_line = curline;
@@ -1881,7 +1976,7 @@ int check_bp(lua_State *L) {
             g_step_next = 0;
             g_step_next_in = 0;
             g_step_next_out = 0;
-            send_msg(g_qid_send, INPUT_MSG, "");
+            agent_send(INPUT_MSG, "");
 
             while (1) {
                 if (loop_recv(L) != 0) {
@@ -1940,6 +2035,19 @@ void hook_handler(lua_State *L, lua_Debug *par) {
         stop_agent();
         return;
     }
+
+    // Keep one Lua stack snapshot stable across a sequence of scripted
+    // commands. The client releases it explicitly; abandoned clients expire.
+    time_t script_deadline = time(NULL) + 15;
+    while (g_script_session && g_opening == RUNNING_STATE_RUNNING) {
+        if (time(NULL) >= script_deadline || loop_recv(L) != 0) {
+            g_script_session = false;
+            stop_agent();
+            break;
+        }
+        usleep(1000);
+    }
+    if (g_opening != RUNNING_STATE_RUNNING) return;
 
     // Fast path: free-running with no step/until and no enabled breakpoints.
     if (g_step == 0 && g_until_active == 0 && !has_enabled_breakpoint()) {

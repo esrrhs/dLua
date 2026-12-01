@@ -98,3 +98,10 @@ jobs:
         export DLUA_AGENT="$PWD/dluaagent.so"
         ./scripts/smoke_attach.sh
         timeout 90 ./scripts/smoke_scenarios.sh
+
+    - name: smoke-batch-cli
+      timeout-minutes: 6
+      run: |
+        export DLUA_HOOKSO="$PWD/hookso"
+        export DLUA_AGENT="$PWD/dluaagent.so"
+        timeout 300 ./scripts/smoke_batch.sh

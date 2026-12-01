@@ -61,6 +61,9 @@ extern "C" int stop_agent();
 extern "C" int is_stop_agent();
 void hook_handler(lua_State *L, lua_Debug *par);
 int lastlevel(lua_State *L);
+extern int g_step_debug_level;
+int process_command(lua_State *, long, char *);
+int process_msg(lua_State *, long, char *);
 int process_bt_command(lua_State *L);
 int process_b_command(lua_State *L, const std::vector<std::string> &result,
                       char data[QUEUED_MESSAGE_MSG_LEN], bool temporary = false);
@@ -318,6 +321,49 @@ static void lastlevel_hook(lua_State *L, lua_Debug *ar) {
     // Stop inside leaf() at "local x = 1" (coro_bt.lua:2).
     if (src.find("coro_bt.lua") != std::string::npos && ar->currentline == 2) {
         g_bt_level = lastlevel(L);
+        auto command = [&](const char *text) {
+            char data[QUEUED_MESSAGE_MSG_LEN] = {0};
+            strncpy(data, text, sizeof(data) - 1);
+            int top = lua_gettop(L);
+            process_command(L, COMMAND_MSG, data);
+            assert(lua_gettop(L) == top);
+        };
+        g_step = 1;
+        g_step_debug_level = 0;
+        command("info args");
+        command("up"); assert(g_step_debug_level == 1);
+        command("up 1"); assert(g_step_debug_level == 2);
+        command("up 999"); assert(g_step_debug_level == 2);
+        command("down 2"); assert(g_step_debug_level == 0);
+        command("frame abc"); assert(g_step_debug_level == 0);
+        command("frame -1"); assert(g_step_debug_level == 0);
+        command("frame 1"); assert(g_step_debug_level == 1);
+        command("frame"); assert(g_step_debug_level == 1);
+        command("info frame"); assert(g_step_debug_level == 1);
+        command("down"); assert(g_step_debug_level == 0);
+        command("where");
+        command("backtrace");
+        auto snapshot = [&](const char *text, bool success) {
+            char data[QUEUED_MESSAGE_MSG_LEN] = {0};
+            strncpy(data, text, sizeof(data) - 1);
+            int top = lua_gettop(L);
+            assert(process_msg(L, SCRIPT_MSG, data) == 0);
+            QueuedMessage reply;
+            assert(msgrcv(g_qid_send, &reply, QUEUED_MESSAGE_MSG_LEN, RESULT_MSG, IPC_NOWAIT) >= 0);
+            assert(std::string(reply.payload, success ? 2 : 5) == (success ? "ok" : "error"));
+            assert(lua_gettop(L) == top);
+        };
+        snapshot("info args", true);
+        snapshot("frame nonsense", false);
+        snapshot("info missing", false);
+        snapshot("continue", false); // asynchronous run-control is intentionally unsupported
+        snapshot("print [arg_value] arg_value + 1", true);
+        snapshot("print [arg_value] error('expected failure')", false);
+        snapshot("list -1", false);
+        snapshot("unknown-command", false);
+        char release[QUEUED_MESSAGE_MSG_LEN] = {0};
+        process_msg(L, RELEASE_MSG, release);
+        g_step = 0;
         process_bt_command(L);
         lua_sethook(L, NULL, 0, 0);
     }
@@ -393,12 +439,12 @@ static void test_coroutines() {
         // Avoid tail calls so mid/top remain on the coroutine stack.
         FILE *fp = fopen("coro_bt.lua", "w");
         assert(fp != NULL);
-        fputs("function leaf()\n", fp);          // 1
+        fputs("function leaf(arg_value)\n", fp);          // 1
         fputs("  local x = 1\n", fp);            // 2  (stop here)
         fputs("  return x\n", fp);               // 3
         fputs("end\n", fp);                      // 4
         fputs("function mid()\n", fp);           // 5
-        fputs("  local r = leaf()\n", fp);       // 6
+        fputs("  local r = leaf(42)\n", fp);       // 6
         fputs("  return r\n", fp);               // 7
         fputs("end\n", fp);                      // 8
         fputs("function top()\n", fp);           // 9
@@ -427,6 +473,10 @@ static void test_coroutines() {
     }
     // lua_getinfo name is often NULL on this path; match frames by source:line.
     // Frame text looks like: "N in ? at coro_bt.lua:LINE"
+    assert(acc.find("Arguments:") != std::string::npos);
+    assert(acc.find("arg_value = 42") != std::string::npos);
+    assert(acc.find("invalid frame number") != std::string::npos);
+    assert(acc.find("frame out of range") != std::string::npos);
     assert(acc.find("coro_bt.lua:2") != std::string::npos);
     assert(acc.find("coro_bt.lua:6") != std::string::npos);
     assert(acc.find("coro_bt.lua:10") != std::string::npos);
@@ -627,6 +677,18 @@ static void test_early_exit() {
         struct msqid_ds ds;
         assert(msgctl(q1, IPC_STAT, &ds) == 0);
         assert(msgctl(q2, IPC_STAT, &ds) == 0);
+
+        // Real cross-process SysV command/ACK roundtrip while the target
+        // runs VM hooks. Multiple commands share one snapshot until RELEASE.
+        assert(recv_type(q2, LOGIN_MSG, NULL, 2000));
+        assert(send_msg(q1, SCRIPT_MSG, "bt") == 0);
+        std::string ack;
+        assert(recv_type(q2, RESULT_MSG, &ack, 2000) && ack == "ok");
+        assert(send_msg(q1, SCRIPT_MSG, "info args") == 0);
+        assert(recv_type(q2, RESULT_MSG, &ack, 2000) && ack == "ok");
+        assert(send_msg(q1, SCRIPT_MSG, "unknown") == 0);
+        assert(recv_type(q2, RESULT_MSG, &ack, 2000) && ack == "error");
+        assert(send_msg(q1, RELEASE_MSG, "") == 0);
 
         int kr = kill(child, SIGKILL);
         assert(kr == 0);

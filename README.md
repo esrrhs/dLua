@@ -121,3 +121,7 @@ This is a hookso-level inject check (no readline/expect): start `lua test.lua`, 
 ## Related Projects
 - [lua-family-bucket](https://github.com/esrrhs/lua-family-bucket)
 - [hookso](https://github.com/esrrhs/hookso)
+
+GDB-style long command aliases, `up`/`down`, `frame`, `info frame` and `info args` are supported; see [usage](usage.md#gdb-compatible-command-names-and-frame-navigation) for syntax and limits.
+
+One-shot attach: `dlua --batch -ex bt -p PID`. Command files: `dlua --batch -x inspect.dlua -p PID` or interactive `source FILE`. See [usage](usage.md#command-files-and-one-shot-attach) for supported inspection commands, exit codes and safety limits.
