@@ -161,8 +161,8 @@ code: local tmp = { 1, 2, { 4, 5 } }
 `help/h`、`backtrace/bt/where`、`break/b`、`info/i`、`next/n`、
 `step/s`、`continue/c`、`disable/dis`、`enable/en`、`delete/d`、
 `print/p`、`list/l`、`frame/f`、`finish/fin`、`quit/q`。
-仅支持明确列出的别名，不支持 GDB 的任意前缀缩写；`print` 沿用原有
-表达式语法，并非新增 GDB 表达式引擎。
+仅支持明确列出的别名，不支持 GDB 的任意前缀缩写；`print` 使用 Lua 表达式语义，
+按选中帧的局部变量/上值/全局变量求值，仍兼容原有 `[names]` 显式捕获语法。
 
 在暂停状态下：
 - `frame [N]`：不带参数显示当前帧；带参数选择第 N 帧（0 为最内层）。
@@ -174,8 +174,8 @@ code: local tmp = { 1, 2, { 4, 5 } }
 - `info breakpoints`：等同 `i b`。
 
 `info locals`、`print`、`list` 使用选中帧；每次新暂停重置到第 0 帧。
-Lua 已消除的尾调用帧无法重建。本轮不新增多 state 会话、既有协程自动发现、
-硬件 watchpoint 或所有协程 hook 的安全卸载能力。
+Lua 已消除的尾调用帧无法重建。运行控制作用于实际执行的协程，选中帧主要作为检查上下文；
+不支持硬件 watchpoint 或独立 state 的并发会话。
 
 ## 命令文件与挂上执行后立即退出
 
@@ -209,12 +209,13 @@ source details.dlua
 CLI 在 attach 前展开文件；交互 source 在执行前展开；缺失/不可读文件直接失败。
 最多 10000 条展开命令，每条最多 1022 字节。
 
-脚本目前支持**检查类命令**：help、bt/backtrace/where、info（locals、args、frame、
-breakpoints）、frame、up/down、print、list 及原短别名。`q/quit` 提前结束序列。
-不支持的命令显式报错，包括异步运行控制（step、next、continue、until、finish）
-及修改命令（set、r、断点编辑）；这些能力仍可在交互模式使用。
-整个序列使用同一个 Lua hook 栈快照，栈帧选择不会在两条命令间漂移。
-在已暂停的交互会话 source 后仍保持暂停。
+脚本现在可执行已有交互检查和修改命令，包括断点创建/删除/启停、condition、set、r，
+以及 step/next/continue/until/finish。q/quit 提前结束序列。
+检查/修改命令保持同一栈快照；运行控制释放快照，只有协程真正到达下一个暂停点才 ACK。
+continue 需要可达断点，否则 8 秒后报错（客户端等待上限 10 秒），不会把“已派发”冒充成功。
+最外层 Lua 帧不能 finish。超时只能在 VM hook 得到执行时检查，无法强行打断无限 Lua/C 调用。
+已暂停时 source 成功后停在最后一个暂停点；超时可能取消运行控制。从运行状态启动的 batch
+在退出前恢复目标继续运行。
 
 遇错立即停止后续命令。CLI 退出码：0 成功；2 参数/命令文件展开失败；
 1 挂载、命令、IPC 超时或 detach 失败。命令完成有明确代理 ACK，不靠 sleep 猜测。
@@ -223,11 +224,56 @@ breakpoints）、frame、up/down、print、list 及原短别名。`q/quit` 提�
 不代表硬实时“瞬间”保证。print 沿用 Lua 表达式语义，有副作用且不是沙箱；
 表达式自身陷入 Lua/C 死循环无法安全强制中断。
 
-正常退出恢复选中 state 的原 hook，并清理 CLI 持有的 IPC 队列和路径文件。
-代理动态库故意保留映射：休眠协程可能仍持有复制的 hook，不能安全 dlclose。
-detach 超时/失败会返回非零；强杀 CLI 不保证目标立即恢复及 IPC 立即清理。
-每个目标只支持单调试会话。
+正常 detach 恢复已捕获协程的 hook，并清理 CLI 持有的 IPC 队列和路径文件。
+客户端 PID 租约让后续 Lua hook 检测已死亡/僵尸 CLI，恢复 hook 并接管清理遗留 IPC。
+若目标阻塞在 C 中，hook 无法及时执行；CLI 在代理/租约装好前被杀也不能保证清理。
+detach 超时/失败返回非零。动态库仍保留映射，详见下方可达性边界。每个目标只支持串行单会话。
 
-CI 的 Lua 5.3/5.4 单测/场景测试覆盖解析与真实 Lua 栈快照 ACK；Lua 5.4 attach
-任务还运行带超时的真实 CLI 批量测试 `scripts/smoke_batch.sh`，覆盖嵌套 source、
+CI 的 Lua 5.3/5.4 单测/场景测试覆盖解析、真实 Lua 栈快照 ACK 与运行控制；两个版本的 attach
+任务都运行带超时的真实 CLI 批量测试 `scripts/smoke_batch.sh`，覆盖嵌套 source、
 静默输出、错误码以及目标存活和再次挂载。
+
+## 条件、上值与求值安全
+
+- `info upvalues` 查看选中函数的捕获值，复杂对象只展示类型摘要。
+- `break file.lua:10 if x > 2` 在命中帧用 Lua 表达式判断；局部变量优先于上值，
+  上值优先于全局，包括 nil 对同名全局的遮蔽。
+- `condition N x > 3` 修改条件；`condition N` 清除条件；仍支持显式 `[x] x > 3` 语法。
+- 非法条件不会替换旧断点条件；非法断点号、编译/运行错误会传回 batch。
+  条件运行错误会暂停供检查，并使正在等待的脚本 continue 失败。
+- `print x + captured` 在选中帧的词法快照中求值；print 报错恢复 Lua 栈，不销毁调试会话，
+  但 batch 仍遇错即停。print/条件里的调用或元方法可能修改目标；没有沙箱、回滚，
+  不能安全中断任意无限 Lua/C 调用。
+
+## 协程与多 state 生命周期边界
+
+attach 使用公开 Lua API 扫描 registry/全局表、可达闭包上值、userdata 值及可见 Lua 帧，
+不调用元方法；发现已有协程后 pin 住并保存各自 hook/mask/count。detach 再扫描并恢复，
+包括 attach 后从未执行过的休眠协程。应用自行替换过的 hook 会保留；新协程继承的调试 hook
+回退到所选 state 的原 hook。pin 住的协程在 detach 前不会被 GC；整个 state 关闭时通过
+registry finalizer 清空代理指针。
+
+扫描最多 20000 个值、深度 48，达到上限会警告。不能遍历 Lua 私有 GC 链表、宿主持有的
+不透明裸指针或被活动 Lua 帧遮住的宿主栈槽；求值产生且被目标保留的闭包也可能引用代理回调。
+因此不宣称发现所有线程或可以安全 dlclose，恢复已知 hook 后动态库仍保留映射，勿外部强卸载。
+独立 lua_State 并发调试仍不支持：第二次 start 被拒绝且不改其 hook；正常 detach 后可改挂
+另一个 state，宿主须串行调用调试 API。
+
+## 自检与版本化打包
+
+`dlua --version` 显示版本；`dlua --doctor` 只读检查 gdb/hookso/agent 路径，报告 Lua CLI
+（嵌入式目标可不需要）及 Yama/ptrace 提示；缺必需工具返回 1。它不能证明目标 Lua ABI、
+符号导出或实际 ptrace 权限，不会改系统设置。
+
+```sh
+./build.sh
+./scripts/package.sh                       # release-packages/dlua-VERSION-linux-ARCH.tar.gz
+./scripts/install.sh "$HOME/.local"         # 不用 sudo，解包目录中也能运行
+```
+
+安装至 PREFIX/lib/dlua/VERSION，通过 PREFIX/bin/dlua 软链启用；重复安装会替换同版本和
+活动软链，可选其他 PREFIX。构建目录已有可执行 hookso 时才一起打包，否则须另装并放 PATH。
+包仍依赖平台运行库和对应 Lua 5.3/5.4 ABI，不是通用静态二进制。CI 按 Lua 版本上传独立
+artifact，并验证临时前缀安装；Lua 源码增加缓存、有限 curl 重试与固定 SHA-256 校验。
+测试目标不再依赖外部 usleep。build.sh 支持 CXX/CPPFLAGS/CXXFLAGS/LDFLAGS/READLINE_LIB
+及原 LUA_INC/LUA_LIB 覆盖项。

@@ -78,6 +78,7 @@ const int INPUT_MSG = 4;
 const int SCRIPT_MSG = 5;
 const int RESULT_MSG = 6;
 const int RELEASE_MSG = 7;
+const int CLIENT_MSG = 8;
 
 static int send_msg(int qid, long type, const char *data, int flags = 0) {
     QueuedMessage msg;

@@ -35,11 +35,15 @@ struct ScriptOptions {
     bool batch = false;
     bool silent = false;
     bool help = false;
+    bool doctor = false;
+    bool version = false;
     std::vector<std::string> commands;
 };
 inline bool parse_script_options(int argc, char **argv, ScriptOptions &o, std::string &error) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i], value;
+        if (a == "--doctor") { o.doctor = true; continue; }
+        if (a == "--version") { o.version = true; continue; }
         if (a == "--help" || a == "-h") { o.help = true; continue; }
         if (a == "--batch" || a == "-batch") { o.batch = true; continue; }
         if (a == "--batch-silent") { o.batch = o.silent = true; continue; }
@@ -65,7 +69,7 @@ inline bool parse_script_options(int argc, char **argv, ScriptOptions &o, std::s
         }
         o.pid = atoi(a.c_str());
     }
-    if (!o.help && !o.pid) { error = "a positive target PID is required"; return false; }
+    if (!o.help && !o.doctor && !o.version && !o.pid) { error = "a positive target PID is required"; return false; }
     return true;
 }
 #endif

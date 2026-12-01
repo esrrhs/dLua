@@ -6,15 +6,21 @@ set -e
 LUA_INC="${LUA_INC:-}"
 LUA_LIB="${LUA_LIB:--llua}"
 
+CXX="${CXX:-g++}"
+CPPFLAGS="${CPPFLAGS:-}"
+CXXFLAGS="${CXXFLAGS:--g3}"
+LDFLAGS="${LDFLAGS:-}"
+READLINE_LIB="${READLINE_LIB:--lreadline}"
+
 INCFLAGS=""
 if [ -n "$LUA_INC" ]; then
   INCFLAGS="-I${LUA_INC}"
 fi
 
-g++ -g3 -o dlua main.cpp -std=c++11 -lreadline
+${CXX} ${CPPFLAGS} ${CXXFLAGS} -o dlua main.cpp -std=c++11 ${READLINE_LIB} ${LDFLAGS}
 
-g++ -g3 -shared -o dluaagent.so agent.cpp -fPIC -std=c++11 ${INCFLAGS}
+${CXX} ${CPPFLAGS} ${CXXFLAGS} -shared -o dluaagent.so agent.cpp -fPIC -std=c++11 ${INCFLAGS} ${LDFLAGS}
 
-g++ -g3 -o test_unit test_unit.cpp agent.cpp -std=c++11 ${INCFLAGS} ${LUA_LIB} -ldl -lreadline
+${CXX} ${CPPFLAGS} ${CXXFLAGS} -o test_unit test_unit.cpp agent.cpp -std=c++11 ${INCFLAGS} ${LUA_LIB} -ldl ${READLINE_LIB} ${LDFLAGS}
 
-g++ -g3 -o test_scenarios test_scenarios.cpp agent.cpp -std=c++11 ${INCFLAGS} ${LUA_LIB} -ldl -lreadline -lpthread
+${CXX} ${CPPFLAGS} ${CXXFLAGS} -o test_scenarios test_scenarios.cpp agent.cpp -std=c++11 ${INCFLAGS} ${LUA_LIB} -ldl ${READLINE_LIB} -lpthread ${LDFLAGS}

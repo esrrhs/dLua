@@ -8,9 +8,8 @@
 // Assertions follow the supported architecture:
 //   - one agent session at a time (g_L / g_opening)
 //   - Lua 5.3/5.4 lua_newthread copies the current hook to a new coroutine
-//   - coroutines created *before* attach are not auto-hooked
-//   - fini_agent restores the hook only on g_L; leftover hooks on other
-//     threads are disarmed when hook_handler next runs on them
+//   - registry/global/local-reachable coroutines are scanned on attach/detach
+//   - known thread hooks are pinned and restored without resuming dormant threads
 //
 // A process-wide alarm prevents a stuck step-wait loop from hanging CI.
 
@@ -244,6 +243,19 @@ static void test_repeated_attach_detach() {
         drain_queue(s.q2);
     }
 
+    // Scanning is bounded even for enormous tables and does not invoke Lua
+    // iterator/index metamethods. It warns rather than claiming completeness.
+    assert(luaL_dostring(L,
+        "scan_limit_test = setmetatable({}, {__pairs=function() error('must not call pairs') end, "
+        "__index=function() error('must not index') end}); "
+        "for i=1,21000 do scan_limit_test[i]=i end") == LUA_OK);
+    attach_and_login(L, s);
+    std::string warning;
+    assert(recv_type(s.q2, SHOW_MSG, &warning, 2000));
+    assert(warning.find("scan reached its safety limit") != std::string::npos);
+    detach_and_stop(L);
+    assert(lua_gethook(L) == dummy_hook);
+
     int hits_mid = g_dummy_hits;
     pump_lua(L, 200);
     assert(g_dummy_hits > hits_mid);
@@ -265,6 +277,8 @@ static void test_multiple_states() {
     Session s = open_session();
     lua_State *L1 = new_lua();
     lua_State *L2 = new_lua();
+    assert(start_agent(NULL, s.pid) == -1);
+    assert(start_agent(L1, 0) == -1);
 
     attach_and_login(L1, s);
     // Cannot start a second session while the first is live.
@@ -356,7 +370,7 @@ static void lastlevel_hook(lua_State *L, lua_Debug *ar) {
         snapshot("info args", true);
         snapshot("frame nonsense", false);
         snapshot("info missing", false);
-        snapshot("continue", false); // asynchronous run-control is intentionally unsupported
+        snapshot("continue extra", false); // malformed run-control must ACK an error
         snapshot("print [arg_value] arg_value + 1", true);
         snapshot("print [arg_value] error('expected failure')", false);
         snapshot("list -1", false);
@@ -376,9 +390,11 @@ static void test_coroutines() {
     Session s = open_session();
     lua_State *L = new_lua();
 
-    // --- 10a: coroutine created *before* attach is not auto-hooked ---
+    // --- 10a: globally reachable pre-existing coroutine is auto-hooked ---
     lua_State *pre = lua_newthread(L);
-    assert(lua_gethook(pre) == NULL);
+    lua_pushvalue(L, -1); lua_setglobal(L, "pre_existing_coroutine");
+    lua_sethook(pre, dummy_hook, LUA_MASKCOUNT, 37);
+    assert(lua_gethook(pre) == dummy_hook);
     int lrc = luaL_loadstring(pre,
                               "local s = 0\n"
                               "for i = 1, 4000 do s = s + i end\n"
@@ -386,10 +402,10 @@ static void test_coroutines() {
     assert(lrc == LUA_OK);
 
     attach_and_login(L, s);
-    assert(lua_gethook(pre) == NULL);
+    assert(lua_gethook(pre) == hook_handler);
     int rrc = resume_co(pre, L, 0);
     assert(rrc == LUA_OK);
-    assert(lua_gethook(pre) == NULL);
+    assert(lua_gethook(pre) == hook_handler);
 
     // --- 10b: coroutine created *after* attach inherits hook_handler ---
     lua_State *co = lua_newthread(L);
@@ -404,11 +420,15 @@ static void test_coroutines() {
     // Still hooked after the work (session is still live).
     assert(lua_gethook(co) == hook_handler);
 
-    // --- 10c: detach restores main hook; leftover inherited hook is disarmed
-    //          the next time that coroutine runs (fini only restores g_L). ---
+    // --- 10c: detach restores main, pre-existing and dormant new thread hooks. ---
+    lua_State *dormant = lua_newthread(L);
+    lua_pushvalue(L, -1); lua_setglobal(L, "dormant_new_coroutine");
+    assert(lua_gethook(dormant) == hook_handler);
     drain_queue(s.q2);
     detach_and_stop(L);
     assert(lua_gethook(L) == NULL);
+    assert(lua_gethook(pre) == dummy_hook && lua_gethookcount(pre) == 37);
+    assert(lua_gethook(dormant) == NULL); // restored without ever resuming it
 
     // Un-resumed leftover: may still point at hook_handler until it runs.
     // Resume a fresh post-attach-style thread that still has the leftover hook:
@@ -513,6 +533,8 @@ static void test_coroutine_breakpoint() {
     assert(luaL_dofile(L, "coro_bp.lua") == LUA_OK);
 
     attach_and_login(L, s);
+    lua_State *co = lua_newthread(L);
+    assert(lua_gethookmask(co) == LUA_MASKCOUNT);
 
     char data[QUEUED_MESSAGE_MSG_LEN];
     memset(data, 0, sizeof(data));
@@ -520,6 +542,7 @@ static void test_coroutine_breakpoint() {
     std::vector<std::string> res = {"b", "coro_bp.lua:3"};
     process_b_command(L, res, data, false);
     assert(!g_blist.empty());
+    assert(lua_gethookmask(co) == LUA_MASKLINE);
     drain_queue(s.q2);
 
     std::atomic<bool> saw_bp(false);
@@ -549,7 +572,6 @@ static void test_coroutine_breakpoint() {
         }
     });
 
-    lua_State *co = lua_newthread(L);
     assert(lua_gethook(co) == hook_handler);
     lua_getglobal(co, "coro_work");
     int rrc = resume_co(co, L, 0);
@@ -583,8 +605,8 @@ static void test_early_exit() {
         attach_and_login(L, s);
         lua_close(L);
         L = NULL;
-        // Agent globals are stale; session queues must still be removable.
-        assert(is_stop_agent() == 0);
+        // Closing-state guard clears agent pointers; CLI-owned queues remain removable.
+        assert(is_stop_agent() == 1);
         struct msqid_ds ds;
         assert(msgctl(s.q1, IPC_STAT, &ds) == 0);
         assert(msgctl(s.q2, IPC_STAT, &ds) == 0);
@@ -715,6 +737,127 @@ static void test_early_exit() {
     std::cout << "  -> PASS" << std::endl;
 }
 
+// Cross-process scripted execution: command completion means a real next stop.
+static void test_scripted_execution() {
+    std::cout << "[Test 13] Scripted run-control, conditions and mutation..." << std::endl;
+    reset_agent_globals();
+    Session s = open_session();
+    std::string file = "/tmp/dlua-run-" + std::to_string(getpid()) + ".lua";
+    {
+        FILE *f = fopen(file.c_str(), "w"); assert(f);
+        fputs("local captured = 7\n"         // 1
+              "function scripted_leaf(v)\n" // 2
+              "  local n = v; local shadow = nil\n"             // 3
+              "  n = n + captured\n"        // 4
+              "  n = n + 1\n"               // 5
+              "  return n\n"                // 6
+              "end\n"                       // 7
+              "function scripted_caller()\n"// 8
+              "  local out = scripted_leaf(3)\n" // 9
+              "  out = out + 1\n"           // 10
+              "  return out\n"              // 11
+              "end\n"                       // 12
+              "while true do scripted_caller() end\n", f);
+        fclose(f);
+    }
+    pid_t child = fork(); assert(child >= 0);
+    if (child == 0) {
+        alarm(30);
+        lua_State *L = new_lua();
+        if (start_agent(L, s.pid) != 0) _exit(2);
+        int rc = luaL_dofile(L, file.c_str());
+        _exit(rc ? 3 : 0);
+    }
+    assert(recv_type(s.q2, LOGIN_MSG, NULL, 3000));
+    auto command = [&](const std::string &text, bool success = true, int wait_ms = 3000) {
+        assert(send_msg(s.q1, SCRIPT_MSG, text.c_str(), IPC_NOWAIT) == 0);
+        long long deadline = now_ms() + wait_ms;
+        std::string output;
+        while (now_ms() < deadline) {
+            long type = 0; char data[QUEUED_MESSAGE_MSG_LEN] = {0};
+            assert(recv_msg(s.q2, type, data) == 0);
+            if (type == SHOW_MSG) output += data;
+            if (type == RESULT_MSG) {
+                if ((std::string(data) == "ok") != success)
+                    std::cerr << "command=" << text << " reply=" << data << " output=" << output << std::endl;
+                assert((std::string(data) == "ok") == success);
+                return output;
+            }
+            if (!type) usleep(1000);
+        }
+        std::cerr << "missing command ACK: " << text << std::endl;
+        kill(child, SIGKILL); waitpid(child, NULL, 0); close_session(s);
+        assert(false); return output;
+    };
+    command("break " + file + ":4 if n == 3");
+    command("continue");
+    assert(command("info upvalues").find("captured = 7") != std::string::npos);
+    assert(command("print n + captured").find("10") != std::string::npos);
+    command("print error('expected')", false);
+    command("r _G.shadow = 99");
+    assert(command("print shadow == nil").find("true") != std::string::npos);
+    command("condition 0 n == 3");
+    command("condition 0 n +", false); // invalid edit leaves the old condition intact
+    command("step");
+    assert(command("print n").find("10") != std::string::npos);
+    command("next");
+    assert(command("print n").find("11") != std::string::npos);
+    command("finish");
+    command("until 11");
+    command("r _G.dlua_script_side_effect = 42");
+    assert(command("print dlua_script_side_effect").find("42") != std::string::npos);
+    command("set _G.dlua_script_side_effect=43");
+    assert(command("print dlua_script_side_effect").find("43") != std::string::npos);
+    command("set x=)", false);
+    command("r error('expected mutation failure')", false);
+    command("disable 0"); command("enable 0");
+    command("condition 0");
+    command("continue");
+    command("delete 0");
+    command("delete 0", false);
+    command("continue", false, 11000); // no breakpoint left: bounded timeout, not fake success
+    assert(send_msg(s.q1, RELEASE_MSG, "") == 0);
+    kill(child, SIGKILL); waitpid(child, NULL, 0);
+    unlink(file.c_str()); close_session(s); reset_agent_globals();
+    std::cout << "  -> PASS" << std::endl;
+}
+
+static void test_client_disappears() {
+    std::cout << "[Test 14] Dead client lease restores hooks and removes IPC..." << std::endl;
+    reset_agent_globals();
+    Session s = open_session();
+    pid_t owner = fork(); assert(owner >= 0);
+    if (owner == 0) _exit(0);
+    waitpid(owner, NULL, 0);
+    pid_t target = fork(); assert(target >= 0);
+    if (target == 0) {
+        alarm(10);
+        lua_State *L = new_lua();
+        lua_sethook(L, dummy_hook, LUA_MASKCOUNT, 47);
+        if (start_agent(L, s.pid) != 0) _exit(2);
+        pump_lua(L);
+        while (!is_stop_agent()) pump_lua(L, 1000);
+        bool restored = lua_gethook(L) == dummy_hook && lua_gethookcount(L) == 47;
+        lua_close(L); _exit(restored ? 0 : 3);
+    }
+    assert(recv_type(s.q2, LOGIN_MSG, NULL, 3000));
+    assert(send_msg(s.q1, CLIENT_MSG, std::to_string(owner).c_str()) == 0);
+    int status = 0; pid_t done = 0;
+    long long deadline = now_ms() + 5000;
+    while (now_ms() < deadline) {
+        done = waitpid(target, &status, WNOHANG);
+        if (done == target) break;
+        usleep(1000);
+    }
+    if (done != target) { kill(target, SIGKILL); waitpid(target, &status, 0); }
+    assert(done == target && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    struct msqid_ds ds;
+    assert(msgctl(s.q1, IPC_STAT, &ds) != 0);
+    assert(access(s.path1.c_str(), F_OK) != 0);
+    close_session(s); reset_agent_globals();
+    std::cout << "  -> PASS" << std::endl;
+}
+
 int main() {
     std::cout << "=== Running dLua Scenario Tests (in-process) ===" << std::endl;
     std::cout << "Lua version: " << LUA_VERSION
@@ -731,6 +874,8 @@ int main() {
     test_coroutines();
     test_coroutine_breakpoint();
     test_early_exit();
+    test_scripted_execution();
+    test_client_disappears();
 
     alarm(0);
     std::cout << "\nALL SCENARIO TESTS PASSED SUCCESSFULLY!" << std::endl;

@@ -166,7 +166,7 @@ while true do
         return x
     end
     f()
-    os.execute("usleep 100")
+    for spin = 1, 10000 do local value = spin * 2 end
 end
 LUA
 }
@@ -254,10 +254,9 @@ scenario_coro_target() {
   call_stop_agent
   wait_stopped
   kill -0 "$LUA_PID" 2>/dev/null || die "coroutine target died after second detach"
-  # Do not dlclose here: lua_newthread copies hook_handler onto worker
-  # coroutines, and fini_agent only restores the hook on g_L. Leftover hooks
-  # self-disarm the next time those threads run; unloading the agent first
-  # would leave a dangling hook pointer.
+  # Known reachable thread hooks are now restored without resuming them.
+  # Still do not dlclose: bounded public-API scanning cannot prove that a host
+  # has no external/raw thread references or retained expression closures.
   stop_lua
   rm -f "$script"
   echo "scenario coroutine target: OK"

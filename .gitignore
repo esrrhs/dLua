@@ -36,3 +36,7 @@ test_scenarios
 
 # Local hookso binary (resolved at runtime; not vendored)
 hookso
+
+# Rebuildable release archives and downloaded Lua sources
+release-packages/
+.lua-downloads/

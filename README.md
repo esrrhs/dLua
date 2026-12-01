@@ -124,4 +124,19 @@ This is a hookso-level inject check (no readline/expect): start `lua test.lua`, 
 
 GDB-style long command aliases, `up`/`down`, `frame`, `info frame` and `info args` are supported; see [usage](usage.md#gdb-compatible-command-names-and-frame-navigation) for syntax and limits.
 
-One-shot attach: `dlua --batch -ex bt -p PID`. Command files: `dlua --batch -x inspect.dlua -p PID` or interactive `source FILE`. See [usage](usage.md#command-files-and-one-shot-attach) for supported inspection commands, exit codes and safety limits.
+One-shot attach: `dlua --batch -ex bt -p PID`. Command files: `dlua --batch -x inspect.dlua -p PID` or interactive `source FILE`. See [usage](usage.md#command-files-and-one-shot-attach) for supported commands, exit codes and safety limits.
+
+### Scripted run-control, lifecycle and releases
+
+Command files/batch now support `step`, `next`, `continue`, `until`, `finish`,
+breakpoint edits, `condition N [EXPR]`, `set` and `r`, with explicit completion at
+real stops and bounded hook-driven waits. Use `info upvalues` and lexical Lua
+`print` expressions. Reachable pre-existing/dormant coroutine hooks are tracked
+and restored; dead-client leases clean up at the next VM hook. Discovery is
+bounded, independent states remain serialized, and the agent is **not dlclosed**.
+See [usage](usage.md) for exact safety limits and expression side effects.
+
+`dlua --doctor` diagnoses dependencies/ptrace; `dlua --version` identifies builds.
+`./scripts/package.sh` creates a versioned archive and `./scripts/install.sh PREFIX`
+installs without sudo. CI now covers true attach/batch on both Lua 5.3/5.4,
+version-labelled artifacts, verified cached downloads and no external usleep.

@@ -6,7 +6,9 @@ cd "$ROOT"
 LUA_BIN="${LUA_BIN:-lua}"
 TMP="$(mktemp -d /tmp/dlua-batch-XXXXXX)"
 PID=""
+CLIENT=""
 cleanup() {
+  if [[ -n "$CLIENT" ]]; then kill -9 "$CLIENT" 2>/dev/null || true; wait "$CLIENT" 2>/dev/null || true; fi
   if [[ -n "$PID" ]]; then
     kill -9 "$PID" 2>/dev/null || true
     wait "$PID" 2>/dev/null || true
@@ -67,6 +69,45 @@ printf '%s\n' 'unknown-command' "print 'SHOULD_NOT_RUN'" > "$TMP/fail-fast"
 expect_failure ./dlua --batch -x "$TMP/fail-fast" -p "$PID"
 ! grep -q 'SHOULD_NOT_RUN' "$TMP/error.out"
 timeout 40 ./dlua --batch -p "$PID"
+# Real run-control completion must wait for a breakpoint/next stop.
+cat > "$TMP/run-control" <<COMMANDS
+break $TMP/target.lua:3 if x >= 0
+condition 0 x >= 0
+continue
+info args
+info upvalues
+print x
+step
+finish
+delete 0
+set _G.batch_mutation=40
+r _G.batch_mutation = _G.batch_mutation + 2
+print batch_mutation
+COMMANDS
+timeout 40 ./dlua --batch -x "$TMP/run-control" -p "$PID" > "$TMP/run.out"
+grep -q '42' "$TMP/run.out"
+kill -0 "$PID"
+./dlua --doctor > "$TMP/doctor.out"
+# Kill a real acknowledged CLI while continue is pending. The target owns
+# recovery only after it observes that client is dead; do not clean IPC here.
+./dlua --batch -ex "print 'LEASE_READY'" -ex continue -p "$PID" > "$TMP/lease.out" 2>&1 &
+CLIENT=$!
+READY=0
+for ((i=0; i<200; ++i)); do
+  if grep -q LEASE_READY "$TMP/lease.out"; then READY=1; break; fi
+  kill -0 "$CLIENT" || { cat "$TMP/lease.out"; exit 1; }
+  sleep 0.1
+done
+[[ "$READY" -eq 1 ]]
+kill -9 "$CLIENT"
+wait "$CLIENT" 2>/dev/null || true
+CLIENT=""
+for ((i=0; i<100; ++i)); do
+  [[ ! -e "/tmp/dlua-$PID-1" && ! -e "/tmp/dlua-$PID-2" ]] && break
+  sleep 0.05
+done
+[[ ! -e "/tmp/dlua-$PID-1" && ! -e "/tmp/dlua-$PID-2" ]]
+kill -0 "$PID"
 # Fresh successful command proves failures didn't leave the target paused.
 timeout 40 ./dlua --batch -ex bt -p "$PID" > "$TMP/again.out"
 grep -q 'target.lua:' "$TMP/again.out"

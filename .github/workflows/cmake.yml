@@ -24,13 +24,18 @@ jobs:
     - name: prepare-deps
       run: |
         sudo apt-get update
-        sudo apt-get install -y libreadline-dev wget build-essential
+        sudo apt-get install -y libreadline-dev curl build-essential
+
+    - uses: actions/cache@v4
+      with:
+        path: .lua-downloads
+        key: lua-source-${{ matrix.lua_version }}-sha256-v1
 
     - name: build-lua
       run: |
         VER=${{ matrix.lua_version }}
-        wget https://www.lua.org/ftp/lua-${VER}.tar.gz
-        tar -xf lua-${VER}.tar.gz
+        ARCHIVE="$(./scripts/fetch_lua.sh "$VER")"
+        tar -xf "$ARCHIVE"
         cd lua-${VER}
         make linux
         sudo make install
@@ -44,9 +49,22 @@ jobs:
       run: |
         ./test_unit
         ./test_scenarios
+        ./dlua --version
+        ./scripts/package.sh
+        ./scripts/install.sh "$RUNNER_TEMP/dlua-install"
+        "$RUNNER_TEMP/dlua-install/bin/dlua" --version
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: dlua-lua-${{ matrix.lua_version }}
+        path: release-packages/*.tar.gz
 
   attach-smoke:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        lua_version: ["5.3.6", "5.4.7"]
     steps:
     - uses: actions/checkout@v4
 
@@ -60,7 +78,7 @@ jobs:
     - name: prepare-deps
       run: |
         sudo apt-get update
-        sudo apt-get install -y libreadline-dev wget build-essential gdb
+        sudo apt-get install -y libreadline-dev curl build-essential gdb
 
     - name: relax-yama-ptrace
       run: |
@@ -72,11 +90,16 @@ jobs:
         fi
         cat /proc/sys/kernel/yama/ptrace_scope || true
 
+    - uses: actions/cache@v4
+      with:
+        path: .lua-downloads
+        key: lua-source-${{ matrix.lua_version }}-sha256-v1
+
     - name: build-lua
       run: |
-        VER=5.4.7
-        wget https://www.lua.org/ftp/lua-${VER}.tar.gz
-        tar -xf lua-${VER}.tar.gz
+        VER=${{ matrix.lua_version }}
+        ARCHIVE="$(./scripts/fetch_lua.sh "$VER")"
+        tar -xf "$ARCHIVE"
         cd lua-${VER}
         make linux
         sudo make install

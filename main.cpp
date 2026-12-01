@@ -1,5 +1,6 @@
 #include "common.h"
 #include "command_script.h"
+#include "version.h"
 #include <chrono>
 
 int g_qid_recv = -1;
@@ -27,10 +28,40 @@ long long cli_ms() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+bool executable_on_path(const std::string &name) {
+    const char *raw = getenv("PATH");
+    if (!raw) return false;
+    std::istringstream path(raw);
+    for (std::string dir; std::getline(path, dir, ':');)
+        if (path_is_executable((dir.empty() ? "." : dir) + "/" + name)) return true;
+    return false;
+}
+int doctor() {
+    int missing = 0;
+    printf("dLua %s diagnostics (read-only)\n", DLUA_VERSION);
+    bool gdb = executable_on_path("gdb");
+    printf("gdb: %s\n", gdb ? "found" : "MISSING"); if (!gdb) ++missing;
+    std::string error;
+    std::string hookso = resolve_hookso(error);
+    printf("hookso: %s\n", hookso.empty() ? "MISSING" : hookso.c_str());
+    if (hookso.empty()) { ++missing; fprintf(stderr, "%s", error.c_str()); }
+    std::string agent = resolve_dluaagent(error);
+    printf("agent: %s\n", agent.empty() ? "MISSING" : agent.c_str());
+    if (agent.empty()) { ++missing; fprintf(stderr, "%s", error.c_str()); }
+    printf("Lua CLI: %s (optional for embedded Lua targets)\n", executable_on_path("lua") ? "found" : "not found");
+    std::ifstream yama("/proc/sys/kernel/yama/ptrace_scope");
+    std::string scope;
+    if (yama >> scope) printf("Yama ptrace_scope: %s%s\n", scope.c_str(), scope == "0" ? "" : " (attach may require permission)");
+    else printf("Yama ptrace_scope: unavailable (kernel/container may restrict ptrace)\n");
+    printf("Target Lua ABI/exported symbols and actual ptrace access must be verified at attach.\n");
+    return missing ? 1 : 0;
+}
+
 int usage() {
     printf("Usage: dlua [-p PID | PID] [--batch | --batch-silent] [-ex COMMAND] [-x FILE]\n");
+    printf("  --doctor checks dependencies/ptrace; --version prints the version.\n");
     printf("  -ex/--eval-command and -x/--command may repeat; source FILE reads debugger commands.\n");
-    printf("  Scripts support inspection commands; execution-control commands are rejected.\n");
+    printf("  Scripts support inspection, breakpoint edits and bounded run-control commands.\n");
     printf("  Env: DLUA_HOOKSO=path/to/hookso  DLUA_AGENT=path/to/dluaagent.so\n");
     return -1;
 }
@@ -274,6 +305,7 @@ int run_script_commands(const std::vector<std::string> &commands) {
                 if (std::string(data) != "ok") {
                     fprintf(stderr, "command failed: %s\n", command.c_str()); return -1;
                 }
+                fflush(stdout); // make batch progress observable through a pipe/file
                 done = true; break;
             }
             if (type == SHOW_MSG && !g_options.silent) process_msg(type, data);
@@ -383,6 +415,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%s\n", option_error.c_str()); usage(); return 2;
     }
     if (g_options.help) { usage(); return 0; }
+    if (g_options.version) { printf("dLua %s\n", DLUA_VERSION); return 0; }
+    if (g_options.doctor) return doctor();
     int pid = g_options.pid;
 
     DLOG("start main %d", pid);
@@ -413,7 +447,8 @@ int main(int argc, char **argv) {
     g_qid_send = qid1;
     g_qid_recv = qid2;
 
-    int result = init_env();
+    int result = send_msg(g_qid_send, CLIENT_MSG, std::to_string(getpid()).c_str(), IPC_NOWAIT);
+    if (result == 0) result = init_env();
     if (result == 0) result = process();
     int cleanup = fini_env();
     return result == 0 && cleanup == 0 ? 0 : 1;

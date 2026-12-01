@@ -65,6 +65,9 @@ int main() {
         ScriptOptions o;
         assert(options({"dlua", "--batch", "-ex", "bt", "--eval-command=info args", "-p", "123"}, o));
         assert(o.pid == 123 && o.batch && o.commands.size() == 2);
+        ScriptOptions doctor, version;
+        assert(options({"dlua", "--doctor"}, doctor) && doctor.doctor);
+        assert(options({"dlua", "--version"}, version) && version.version);
         ScriptOptions silent;
         assert(options({"dlua", "--batch-silent", "123"}, silent) && silent.silent);
         for (auto args : std::vector<std::vector<std::string>>{

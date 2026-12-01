@@ -167,7 +167,7 @@ Long command names now coexist with all existing short aliases:
 `step/s`, `continue/c`, `disable/dis`, `enable/en`, `delete/d`,
 `print/p`, `list/l`, `frame/f`, `finish/fin`, `quit/q`.
 These are exact aliases, not GDB-style arbitrary prefix abbreviations.
-`print` keeps dLua's existing expression syntax; it is not a new GDB evaluator.
+`print` accepts Lua expressions (locals/upvalues/globals in the selected frame), not C/GDB expressions; explicit `[names]` capture syntax still works.
 
 While stopped:
 - `frame [N]`: display the selected frame, or select frame N (0 is innermost).
@@ -181,8 +181,8 @@ While stopped:
 
 `info locals`, `print`, and `list` use the selected frame. A new stop resets
 selection to frame 0. Tail-called Lua frames cannot be reconstructed.
-These changes do not add multi-state sessions, pre-existing coroutine discovery,
-hardware watchpoints, or safe unloading of all inherited coroutine hooks.
+Run-control operates on the executing coroutine; frame selection is primarily
+an inspection context. There are no hardware watchpoints or concurrent independent-state sessions.
 
 ## Command files and one-shot attach
 
@@ -201,7 +201,7 @@ readline. An empty batch only attaches/detaches. `--batch-silent` additionally
 suppresses command output on stdout; diagnostics and the exit status remain.
 `--help` prints syntax without attaching.
 
-At the interactive prompt, `source FILE` runs an inspection command file:
+At the interactive prompt, `source FILE` runs a debugger command file:
 
 ```text
 # inspect.dlua: debugger commands, NOT Lua source
@@ -221,14 +221,17 @@ before attach for CLI options (before execution for interactive `source`);
 missing/unreadable files or cycles fail. Limit: 10000 expanded commands,
 1022 bytes per command.
 
-Scripted commands currently support **inspection**: help, bt/backtrace/where,
-info (locals, args, frame, breakpoints), frame, up/down, print, list, and their
-existing short aliases. `q/quit` ends the sequence. Unsupported commands,
-including asynchronous execution-control (`step`, `next`, `continue`, `until`,
-`finish`) and mutation (`set`, `r`, breakpoint edits), fail explicitly rather
-than pretending to execute. Those remain available interactively.
-Each sequence uses a single Lua-hook stack snapshot, keeping frame selection
-stable. `source` from an already paused session returns to that paused session.
+Scripts now accept the existing interactive inspection and mutation commands,
+including breakpoint creation/deletion/enabling/disabling, `condition`, `set`,
+`r`, and `step/next/continue/until/finish`. `q/quit` ends the sequence.
+Inspection/mutation commands share a stable snapshot. Run-control releases it
+and acknowledges completion only at the next actual stop on that coroutine.
+`continue` therefore needs a reachable breakpoint; without one it fails after
+8 seconds (client response limit 10s), rather than reporting dispatch as success.
+`finish` on the outermost Lua frame is rejected. Unbounded Lua/C execution
+cannot be interrupted safely; this timeout is checked only when VM hooks run.
+A successful `source` entered while paused ends at its last stop; timeout may
+cancel running control. A batch started while running resumes the target before detach.
 
 Execution is fail-fast; later commands are not run after an error. CLI exit
 codes: 0 success, 2 invalid arguments/command-file expansion, 1 attach, command,
@@ -240,13 +243,73 @@ permissions: this is one-shot operation, **not a hard real-time guarantee**.
 `print` retains existing Lua expression semantics, can have side effects, and is
 not sandboxed; an expression stuck inside Lua/C cannot be safely interrupted.
 
-On normal exit the original selected-state hook is restored and CLI-owned IPC
-queues/path files are removed. The agent library intentionally stays mapped in
-the target: dormant coroutines can retain copied hook pointers, so `dlclose`
-would be unsafe. A failed/timed-out detach is reported nonzero. Abruptly killing
-the CLI is not a guarantee of immediate target recovery or IPC removal.
-Only one debugger session per target is supported.
+Normal detach restores captured hooks on known coroutines and removes CLI-owned
+IPC queues/path files. A client PID lease lets a subsequent Lua hook detect a
+dead/zombie CLI, restore hooks, and remove abandoned IPC. No hook can run while
+the target is blocked in C; killing the CLI before the agent/lease is installed
+still cannot guarantee cleanup. A failed/timed-out detach is reported nonzero.
+The agent library intentionally remains mapped; see the reachability limits below.
+Only one serialized debugger session per target is supported.
 
-CI runs parser/unit and real-Lua snapshot/ACK tests on Lua 5.3/5.4; the Lua 5.4
-attach job also runs bounded real CLI batch tests (`scripts/smoke_batch.sh`),
+CI runs parser/unit and real-Lua snapshot/ACK/run-control tests on Lua 5.3/5.4;
+both Lua versions' attach jobs also run bounded real CLI batch tests (`scripts/smoke_batch.sh`),
 including nested source, silent output, failures, and target survival/re-attach.
+
+## Conditions, upvalues and evaluation safety
+
+- `info upvalues` lists captures of the selected closure (scalars or type summaries).
+- `break file.lua:10 if x > 2` evaluates the Lua condition in the hit frame:
+  locals shadow upvalues, which shadow globals, including nil shadowing.
+- `condition N x > 3` replaces a breakpoint condition; `condition N` removes it.
+  Explicit `condition N [x] x > 3` / `break ... if [x] x > 3` remain supported.
+- Invalid conditions leave the previous breakpoint unchanged. Invalid breakpoint
+  IDs and compile/runtime errors are signalled to batch clients. A condition
+  runtime error stops for inspection and fails a pending scripted continue.
+- `print x + captured` uses the selected frame's lexical snapshot. A print error
+  restores the Lua stack and does not destroy the debugging session; batch is
+  still fail-fast. Calls/metamethods in print or conditions can mutate the target.
+  There is no sandbox, rollback, or safe interruption of arbitrary infinite Lua/C calls.
+
+## Coroutine and state lifecycle boundaries
+
+Attach scans registry/global tables, reachable closures/upvalues, userdata values
+and visible Lua frames for existing coroutines, without invoking metamethods.
+It pins discovered threads and saves each hook/mask/count. Detach scans again and
+restores these hooks, including dormant threads that never ran after attach.
+If the application has replaced a debugger hook in the meantime, its new hook
+is preserved. Newly inherited debugger hooks fall back to the selected state's
+original hook. Pinned threads cannot be collected until detach; closing the whole
+state clears agent pointers with a registry finalizer.
+
+Traversal is bounded to 20000 visited values and depth 48 and warns if incomplete.
+It cannot enumerate the VM's private GC list or opaque host-held raw pointers /
+host stack slots hidden below active Lua frames. Retained expression closures may
+also refer to agent callbacks. Thus **no claim of complete thread discovery or
+safe dlclose** is made; the library stays mapped even after known hooks are restored.
+Do not externally unload it. Concurrent independent `lua_State` sessions are not
+supported: a second start is rejected without changing its hook, and a clean
+detach allows attaching a different state. Hosts must serialize debugger API calls.
+
+## Diagnostics and versioned packages
+
+`dlua --version` prints the version. `dlua --doctor` checks gdb, hookso and agent
+paths, reports Lua CLI availability (optional for embedded targets) and Yama /
+ptrace hints without changing settings. It exits 1 for missing required tools;
+it cannot prove a target's Lua ABI, exported symbols or actual ptrace permission.
+
+```sh
+./build.sh
+./scripts/package.sh                       # release-packages/dlua-VERSION-linux-ARCH.tar.gz
+./scripts/install.sh "$HOME/.local"         # no sudo; also works inside extracted package
+```
+
+Installation uses PREFIX/lib/dlua/VERSION and a PREFIX/bin/dlua symlink. Running
+it again replaces that version and the active symlink; choose a different PREFIX
+if needed. hookso is included only when an executable is present in the build
+folder; otherwise install it separately/on PATH. Packages depend on platform
+runtime libraries and the agent's Lua 5.3/5.4 ABI; they are not universal static
+binaries. CI uploads separate artifacts labelled by Lua version, checks a temporary
+installation, caches source archives, and uses bounded curl retries plus pinned
+SHA-256 validation for Lua downloads. Test targets use Lua VM work instead of an
+external `usleep` utility. `build.sh` supports CXX/CPPFLAGS/CXXFLAGS/LDFLAGS,
+READLINE_LIB and existing LUA_INC/LUA_LIB overrides.

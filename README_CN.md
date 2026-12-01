@@ -123,4 +123,16 @@
 
 现已支持 GDB 风格完整命令别名、`up`/`down`、`frame`、`info frame` 与 `info args`；详见[用法说明](usage_CN.md)中的语法及限制。
 
-单次挂载执行退出：`dlua --batch -ex bt -p PID`；命令文件：`dlua --batch -x inspect.dlua -p PID` 或交互 `source FILE`。支持的检查命令、退出码和安全边界详见[用法说明](usage_CN.md)。
+单次挂载执行退出：`dlua --batch -ex bt -p PID`；命令文件：`dlua --batch -x inspect.dlua -p PID` 或交互 `source FILE`。支持的命令、退出码和安全边界详见[用法说明](usage_CN.md)。
+
+### 脚本运行控制、生命周期与发布
+
+命令文件/batch 现可执行 step、next、continue、until、finish、断点编辑、
+`condition N [EXPR]`、set 和 r；到真实暂停点才确认完成，并有基于 hook 的等待上限。
+新增 info upvalues 与按词法作用域的 Lua print。跟踪并恢复可达的既有/休眠协程 hook，
+客户端死亡后在下一次 VM hook 清理；扫描有界，独立 state 仍串行，**不执行 dlclose**。
+完整限制与表达式副作用见[用法说明](usage_CN.md)。
+
+`dlua --doctor` 自检依赖/ptrace，`dlua --version` 显示版本。
+`./scripts/package.sh` 生成版本化压缩包，`./scripts/install.sh PREFIX` 无需 sudo 安装。
+CI 增加 Lua 5.3/5.4 双版本真实 attach/batch、按版本 artifact、校验缓存下载并去除 usleep 依赖。
